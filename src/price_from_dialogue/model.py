@@ -29,16 +29,22 @@ def _multi_target_nll(logits: torch.Tensor, target_mask: torch.Tensor) -> torch.
 
 
 class ExtractivePriceModel(nn.Module):
-    def __init__(self, cfg: ModelConfig, pretrained: bool = True) -> None:
+    def __init__(
+        self,
+        cfg: ModelConfig,
+        pretrained: bool = True,
+        hf_config_path: Path | str | None = None,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
 
-        hf_config = AutoConfig.from_pretrained(cfg.model_name)
+        config_source = str(hf_config_path) if hf_config_path is not None else cfg.model_name
+        hf_config = AutoConfig.from_pretrained(config_source)
         if hasattr(hf_config, "reference_compile"):
             hf_config.reference_compile = False
 
         if pretrained:
-            kwargs: dict[str, object] = {"config": hf_config}
+            kwargs: dict[str, object] = {"config": hf_config, "use_kernels": False}
             if cfg.attn_implementation:
                 kwargs["attn_implementation"] = cfg.attn_implementation
             try:
@@ -47,6 +53,9 @@ class ExtractivePriceModel(nn.Module):
                 self.encoder = AutoModel.from_pretrained(cfg.model_name, config=hf_config)
         else:
             self.encoder = AutoModel.from_config(hf_config)
+
+        if hasattr(self.encoder, "set_use_kernels"):
+            self.encoder.set_use_kernels(False)
 
         if cfg.gradient_checkpointing:
             self.encoder.gradient_checkpointing_enable()
@@ -105,6 +114,7 @@ class ExtractivePriceModel(nn.Module):
             json.dumps(asdict(self.cfg), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        self.encoder.config.save_pretrained(out_dir)
         # Ensure contiguous tensors before safetensors serialization.
         state = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
         save_file(state, str(out_dir / "model.safetensors"))
@@ -119,7 +129,8 @@ class ExtractivePriceModel(nn.Module):
         raw_cfg = json.loads((in_dir / "model_config.json").read_text(encoding="utf-8"))
         cfg = ModelConfig(**raw_cfg)
         cfg.gradient_checkpointing = False
-        model = cls(cfg, pretrained=False)
+        hf_cfg_path = in_dir if (in_dir / "config.json").exists() else None
+        model = cls(cfg, pretrained=False, hf_config_path=hf_cfg_path)
         state = load_file(str(in_dir / "model.safetensors"), device=str(map_location))
         model.load_state_dict(state)
         return model
