@@ -13,7 +13,10 @@ import numpy as np
 import pandas as pd
 import yaml
 from catboost import CatBoostClassifier, CatBoostRanker, Pool
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from price_from_dialogue.candidates import load_candidate_pools
 from price_from_dialogue.data import load_csv
@@ -40,9 +43,10 @@ META_COLUMNS = ("chat_id", "vertical", "candidate_text", "is_target", "target")
 class RerankerConfig:
     run_name: str = "reranker_catboost"
     experiment_name: str = "price_from_dialogue"
-    mode: str = "query_softmax"  # "query_softmax" or "factored"
+    mode: str = "query_softmax"  # "query_softmax", "factored", "linear_l2", or "prob_ensemble"
     use_residual_baseline: bool = False
     feature_set: str = "full"  # "full" or "compact"
+    linear_alpha: float = 500.0
     softmax_temperature: float = 3.0
     model_weights: dict[str, float] = field(default_factory=dict)
     vertical_weights: dict[str, float] = field(
@@ -640,6 +644,36 @@ def _fit_factored_fold(
     return (span_ranker, accept_gate), val_scores
 
 
+def _build_linear_matrix(feat_df: pd.DataFrame, feature_cols: list[str]) -> np.ndarray:
+    num_cols = [c for c in feature_cols if c not in CAT_FEATURE_NAMES]
+    x_df = feat_df[num_cols].copy()
+    for v in VERTICALS:
+        is_v = (feat_df["vertical"] == v).astype(np.float64)
+        x_df[f"v_{v}_none"] = is_v * feat_df["is_none"].astype(np.float64)
+        if "m0_prob" in feat_df.columns:
+            x_df[f"v_{v}_m0"] = is_v * feat_df["m0_prob"].astype(np.float64)
+    return x_df.to_numpy(dtype=np.float64)
+
+
+def _fit_linear_fold(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    feature_cols: list[str],
+    cfg: RerankerConfig,
+) -> tuple[Pipeline, np.ndarray]:
+    x_tr = _build_linear_matrix(train_df, feature_cols)
+    y_tr = train_df["is_target"].to_numpy(dtype=int)
+    w_tr = _make_group_weights(train_df, cfg.vertical_weights)
+    x_va = _build_linear_matrix(val_df, feature_cols)
+    clf = make_pipeline(
+        StandardScaler(),
+        LogisticRegression(C=1.0 / max(cfg.linear_alpha, 1e-6), max_iter=1000),
+    )
+    clf.fit(x_tr, y_tr, logisticregression__sample_weight=w_tr)
+    va_scores = np.asarray(clf.decision_function(x_va), dtype=np.float64)
+    return clf, va_scores
+
+
 def predict_with_models(
     feat_df: pd.DataFrame,
     models: list[Any],
@@ -650,6 +684,15 @@ def predict_with_models(
     """Average candidate scores across a list of fold models."""
     cat_indices = [feature_cols.index(c) for c in CAT_FEATURE_NAMES if c in feature_cols]
     accum = np.zeros(len(feat_df), dtype=np.float64)
+
+    if mode == "prob_ensemble":
+        return feat_df["weighted_prob"].to_numpy(dtype=np.float64)
+
+    if mode == "linear_l2":
+        x = _build_linear_matrix(feat_df, feature_cols)
+        for m in models:
+            accum += np.asarray(m.decision_function(x), dtype=np.float64)
+        return accum / max(len(models), 1)
 
     if mode == "query_softmax":
         base = _residual_baseline(feat_df) if use_residual_baseline else None
@@ -895,6 +938,18 @@ def run_reranker_cv(
                 span_ranker.get_feature_importance(type="PredictionValuesChange"),
                 dtype=np.float64,
             )
+        elif cfg.mode == "linear_l2":
+            model, va_scores = _fit_linear_fold(tr_feat, va_feat, feature_cols, cfg)
+            coef = np.abs(model.named_steps["logisticregression"].coef_[0])
+            num_count = len([c for c in feature_cols if c not in CAT_FEATURE_NAMES])
+            for fi, col in enumerate(feature_cols):
+                if col not in CAT_FEATURE_NAMES:
+                    idx_num = [c for c in feature_cols if c not in CAT_FEATURE_NAMES].index(col)
+                    if idx_num < num_count:
+                        feat_imp_accum[fi] += float(coef[idx_num])
+        elif cfg.mode == "prob_ensemble":
+            model = None
+            va_scores = va_feat["weighted_prob"].to_numpy(dtype=np.float64)
         else:
             raise ValueError(f"Unknown reranker mode: {cfg.mode!r}")
 
@@ -1135,7 +1190,7 @@ def train_reranker_oof_to_val(
                 model.get_feature_importance(type="PredictionValuesChange"),
                 dtype=np.float64,
             )
-        else:
+        elif cfg.mode == "factored":
             model, va_scores = _fit_factored_fold(
                 tr_feat, va_feat, feature_cols, cfg, seed=cfg.seed + fold_idx
             )
@@ -1144,6 +1199,13 @@ def train_reranker_oof_to_val(
                 span_ranker.get_feature_importance(type="PredictionValuesChange"),
                 dtype=np.float64,
             )
+        elif cfg.mode == "linear_l2":
+            model, va_scores = _fit_linear_fold(tr_feat, va_feat, feature_cols, cfg)
+        elif cfg.mode == "prob_ensemble":
+            model = None
+            va_scores = va_feat["weighted_prob"].to_numpy(dtype=np.float64)
+        else:
+            raise ValueError(f"Unknown reranker mode: {cfg.mode!r}")
         oof_scores[va_mask] = va_scores
         fold_models.append(model)
 
