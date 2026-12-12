@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+from transformers import AutoConfig, AutoModel
+
+NEG_INF = -1e9
+
+
+@dataclass
+class ModelConfig:
+    model_name: str = "deepvk/RuModernBERT-base"
+    dropout: float = 0.1
+    aux_cls_weight: float = 0.5
+    attn_implementation: str = "sdpa"
+    gradient_checkpointing: bool = False
+
+
+def _multi_target_nll(logits: torch.Tensor, target_mask: torch.Tensor) -> torch.Tensor:
+    log_probs = F.log_softmax(logits, dim=-1)
+    masked = log_probs.masked_fill(~target_mask, float("-inf"))
+    return -torch.logsumexp(masked, dim=-1).mean()
+
+
+class ExtractivePriceModel(nn.Module):
+    def __init__(self, cfg: ModelConfig, pretrained: bool = True) -> None:
+        super().__init__()
+        self.cfg = cfg
+
+        hf_config = AutoConfig.from_pretrained(cfg.model_name)
+        if hasattr(hf_config, "reference_compile"):
+            hf_config.reference_compile = False
+
+        if pretrained:
+            kwargs: dict[str, object] = {"config": hf_config}
+            if cfg.attn_implementation:
+                kwargs["attn_implementation"] = cfg.attn_implementation
+            try:
+                self.encoder = AutoModel.from_pretrained(cfg.model_name, **kwargs)
+            except (ValueError, TypeError):
+                self.encoder = AutoModel.from_pretrained(cfg.model_name, config=hf_config)
+        else:
+            self.encoder = AutoModel.from_config(hf_config)
+
+        if cfg.gradient_checkpointing:
+            self.encoder.gradient_checkpointing_enable()
+
+        hidden_size = int(hf_config.hidden_size)
+        self.dropout = nn.Dropout(cfg.dropout)
+        self.qa_outputs = nn.Linear(hidden_size, 2)
+        self.cls_head = nn.Linear(hidden_size, 1) if cfg.aux_cls_weight > 0.0 else None
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        valid_span_mask: torch.Tensor,
+        start_targets: torch.Tensor | None = None,
+        end_targets: torch.Tensor | None = None,
+        has_price: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+        seq_out = self.dropout(outputs.last_hidden_state)
+
+        qa_logits = self.qa_outputs(seq_out).float()
+        start_logits = qa_logits[:, :, 0].masked_fill(~valid_span_mask, NEG_INF)
+        end_logits = qa_logits[:, :, 1].masked_fill(~valid_span_mask, NEG_INF)
+
+        result: dict[str, torch.Tensor] = {
+            "start_logits": start_logits,
+            "end_logits": end_logits,
+        }
+
+        cls_logits: torch.Tensor | None = None
+        if self.cls_head is not None:
+            cls_logits = self.cls_head(seq_out[:, 0, :]).squeeze(-1).float()
+            result["cls_logits"] = cls_logits
+
+        if start_targets is not None and end_targets is not None:
+            start_loss = _multi_target_nll(start_logits, start_targets)
+            end_loss = _multi_target_nll(end_logits, end_targets)
+            span_loss = 0.5 * (start_loss + end_loss)
+            loss = span_loss
+            result["span_loss"] = span_loss
+
+            if cls_logits is not None and has_price is not None:
+                cls_loss = F.binary_cross_entropy_with_logits(cls_logits, has_price.float())
+                loss = loss + self.cfg.aux_cls_weight * cls_loss
+                result["cls_loss"] = cls_loss
+
+            result["loss"] = loss
+
+        return result
+
+    def save_checkpoint(self, save_dir: Path | str) -> None:
+        out_dir = Path(save_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "model_config.json").write_text(
+            json.dumps(asdict(self.cfg), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # Ensure contiguous tensors before safetensors serialization.
+        state = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
+        save_file(state, str(out_dir / "model.safetensors"))
+
+    @classmethod
+    def load_checkpoint(
+        cls,
+        load_dir: Path | str,
+        map_location: str | torch.device = "cpu",
+    ) -> ExtractivePriceModel:
+        in_dir = Path(load_dir)
+        raw_cfg = json.loads((in_dir / "model_config.json").read_text(encoding="utf-8"))
+        cfg = ModelConfig(**raw_cfg)
+        cfg.gradient_checkpointing = False
+        model = cls(cfg, pretrained=False)
+        state = load_file(str(in_dir / "model.safetensors"), device=str(map_location))
+        model.load_state_dict(state)
+        return model

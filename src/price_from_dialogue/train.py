@@ -1,0 +1,522 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import mlflow
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
+
+from price_from_dialogue.data import (
+    FormattedDialogue,
+    LengthGroupedBatchSampler,
+    QADataCollator,
+    QADataset,
+    QAFeature,
+    build_qa_features,
+    deduplicate_train,
+    format_dataframe,
+    load_csv,
+)
+from price_from_dialogue.decoding import (
+    SpanCandidate,
+    aggregate_dialogue_candidates,
+    apply_threshold,
+    tune_global_threshold,
+)
+from price_from_dialogue.metrics import VERTICALS, compute_metrics, validate_submission
+from price_from_dialogue.model import ExtractivePriceModel, ModelConfig
+from price_from_dialogue.tracking import start_run
+
+
+@dataclass
+class TrainConfig:
+    run_name: str = "baseline_rumodernbert_base"
+    experiment_name: str = "price_from_dialogue"
+    train_path: str = "../data/train.csv"
+    val_path: str = "../data/val.csv"
+    test_path: str = "../data/test.csv"
+    output_dir: str = "outputs/baseline_rumodernbert_base"
+
+    model: ModelConfig = field(default_factory=ModelConfig)
+
+    max_length: int = 768
+    stride: int = 128
+    collapse_media_spam: bool = True
+    include_vertical: bool = True
+    mask_seller_logits: bool = True
+
+    epochs: int = 5
+    batch_size: int = 16
+    eval_batch_size: int = 32
+    grad_accum_steps: int = 2
+    learning_rate: float = 3e-5
+    head_lr_mult: float = 5.0
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.1
+    max_grad_norm: float = 1.0
+    fp16: bool = True
+    seed: int = 42
+    num_workers: int = 2
+
+    max_answer_tokens: int = 16
+    n_best: int = 20
+    enforce_same_message: bool = True
+    cls_score_weight: float = 0.0
+    generate_test_predictions: bool = True
+
+    @classmethod
+    def from_yaml(cls, path: Path | str) -> TrainConfig:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        model_raw = raw.pop("model", {})
+        model_cfg = ModelConfig(**model_raw)
+        return cls(model=model_cfg, **raw)
+
+    def flat_params(self) -> dict[str, Any]:
+        data = asdict(self)
+        model_data = data.pop("model")
+        for k, v in model_data.items():
+            data[f"model_{k}"] = v
+        return data
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def build_optimizer(model: ExtractivePriceModel, cfg: TrainConfig) -> torch.optim.AdamW:
+    no_decay = ("bias", "LayerNorm.weight", "layer_norm.weight", "norm.weight")
+    encoder_decay, encoder_no_decay = [], []
+    head_decay, head_no_decay = [], []
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        is_head = not name.startswith("encoder.")
+        is_no_decay = any(nd in name for nd in no_decay)
+        if is_head:
+            (head_no_decay if is_no_decay else head_decay).append(param)
+        else:
+            (encoder_no_decay if is_no_decay else encoder_decay).append(param)
+
+    head_lr = cfg.learning_rate * cfg.head_lr_mult
+    groups = [
+        {"params": encoder_decay, "lr": cfg.learning_rate, "weight_decay": cfg.weight_decay},
+        {"params": encoder_no_decay, "lr": cfg.learning_rate, "weight_decay": 0.0},
+        {"params": head_decay, "lr": head_lr, "weight_decay": cfg.weight_decay},
+        {"params": head_no_decay, "lr": head_lr, "weight_decay": 0.0},
+    ]
+    groups = [g for g in groups if g["params"]]
+    return torch.optim.AdamW(groups)
+
+
+@torch.no_grad()
+def predict_candidates(
+    model: ExtractivePriceModel,
+    dialogues: list[FormattedDialogue],
+    features: list[QAFeature],
+    collator: QADataCollator,
+    device: torch.device,
+    batch_size: int = 32,
+    use_fp16: bool = True,
+    max_answer_tokens: int = 16,
+    n_best: int = 20,
+    enforce_same_message: bool = True,
+    num_workers: int = 2,
+) -> tuple[list[SpanCandidate], float | None]:
+    model.eval()
+    # Sort windows by length for fast inference, then restore original order.
+    order = sorted(range(len(features)), key=lambda i: len(features[i].input_ids), reverse=True)
+    sorted_feats = [features[i] for i in order]
+    loader = DataLoader(
+        QADataset(sorted_feats),
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collator,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    all_start: list[np.ndarray | None] = [None] * len(features)
+    all_end: list[np.ndarray | None] = [None] * len(features)
+    all_cls: list[float | None] = [None] * len(features)
+    has_cls = model.cls_head is not None
+    losses: list[float] = []
+
+    amp_enabled = use_fp16 and device.type == "cuda"
+    cursor = 0
+    for batch in loader:
+        bsz = batch["input_ids"].size(0)
+        inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+            out = model(**inputs)
+
+        if "loss" in out:
+            losses.append(float(out["loss"].item()))
+
+        s_np = out["start_logits"].detach().cpu().numpy()
+        e_np = out["end_logits"].detach().cpu().numpy()
+        c_np = out["cls_logits"].detach().cpu().numpy() if has_cls and "cls_logits" in out else None
+
+        for j in range(bsz):
+            orig_idx = order[cursor + j]
+            seq_len = len(features[orig_idx].input_ids)
+            all_start[orig_idx] = s_np[j, :seq_len]
+            all_end[orig_idx] = e_np[j, :seq_len]
+            if c_np is not None:
+                all_cls[orig_idx] = float(c_np[j])
+        cursor += bsz
+
+    start_list = [arr for arr in all_start if arr is not None]
+    end_list = [arr for arr in all_end if arr is not None]
+    cls_list = [float(x) for x in all_cls if x is not None] if has_cls else None
+
+    candidates = aggregate_dialogue_candidates(
+        dialogues=dialogues,
+        features=features,
+        all_start_logits=start_list,
+        all_end_logits=end_list,
+        all_cls_logits=cls_list,
+        max_answer_tokens=max_answer_tokens,
+        n_best=n_best,
+        enforce_same_message=enforce_same_message,
+    )
+    mean_loss = float(np.mean(losses)) if losses else None
+    return candidates, mean_loss
+
+
+def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dict[str, float]:
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    seed_everything(cfg.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    output_dir = Path(cfg.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    train_df_raw = load_csv(cfg.train_path, is_test=False)
+    train_df, dedup_stats = deduplicate_train(train_df_raw)
+    val_df = load_csv(cfg.val_path, is_test=False)
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model.model_name)
+    pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    collator = QADataCollator(pad_token_id=pad_token_id, pad_to_multiple_of=8)
+
+    train_dialogues = format_dataframe(
+        train_df,
+        collapse_media_spam=cfg.collapse_media_spam,
+        include_vertical=cfg.include_vertical,
+    )
+    val_dialogues = format_dataframe(
+        val_df,
+        collapse_media_spam=cfg.collapse_media_spam,
+        include_vertical=cfg.include_vertical,
+    )
+
+    train_features, train_feat_stats = build_qa_features(
+        train_dialogues,
+        tokenizer=tokenizer,
+        max_length=cfg.max_length,
+        stride=cfg.stride,
+        is_train=True,
+        mask_seller_logits=cfg.mask_seller_logits,
+    )
+    val_features, val_feat_stats = build_qa_features(
+        val_dialogues,
+        tokenizer=tokenizer,
+        max_length=cfg.max_length,
+        stride=cfg.stride,
+        is_train=False,
+        mask_seller_logits=cfg.mask_seller_logits,
+    )
+
+    lengths = [len(f.input_ids) for f in train_features]
+    batch_sampler = LengthGroupedBatchSampler(
+        lengths=lengths,
+        batch_size=cfg.batch_size,
+        seed=cfg.seed,
+    )
+    train_loader = DataLoader(
+        QADataset(train_features),
+        batch_sampler=batch_sampler,
+        collate_fn=collator,
+        num_workers=cfg.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    model = ExtractivePriceModel(cfg.model, pretrained=True).to(device)
+    optimizer = build_optimizer(model, cfg)
+    steps_per_epoch = (len(train_loader) + cfg.grad_accum_steps - 1) // cfg.grad_accum_steps
+    total_steps = steps_per_epoch * cfg.epochs
+    warmup_steps = int(total_steps * cfg.warmup_ratio)
+    scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+
+    amp_enabled = cfg.fp16 and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+
+    val_verticals = list(val_df["vertical"])
+    val_targets = list(val_df["target"])
+
+    params = cfg.flat_params()
+    params.update({f"dedup_{k}": v for k, v in dedup_stats.items()})
+    params["train_windows"] = train_feat_stats["num_windows"]
+    params["train_skipped_unalignable"] = train_feat_stats["skipped_unalignable"]
+    params["val_windows"] = val_feat_stats["num_windows"]
+    params["device"] = str(device)
+    if device.type == "cuda":
+        params["gpu_name"] = torch.cuda.get_device_name(0)
+
+    best_macro_f1 = -1.0
+    best_epoch = -1
+    best_model_dir = output_dir / "best_model"
+
+    with start_run(
+        run_name=cfg.run_name,
+        experiment_name=cfg.experiment_name,
+        params=params,
+        tags={"model_name": cfg.model.model_name, "task": "extractive_qa"},
+    ):
+        cfg_dump_path = output_dir / "resolved_config.yaml"
+        cfg_dump_path.write_text(
+            yaml.safe_dump(asdict(cfg), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        mlflow.log_artifact(str(cfg_dump_path))
+        if config_path is not None:
+            mlflow.log_artifact(str(config_path))
+
+        t0 = time.perf_counter()
+        for epoch in range(1, cfg.epochs + 1):
+            model.train()
+            batch_sampler.set_epoch(epoch)
+            optimizer.zero_grad(set_to_none=True)
+
+            running_loss = 0.0
+            n_batches = 0
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{cfg.epochs}", leave=False)
+
+            for step, batch in enumerate(pbar, start=1):
+                inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                with torch.amp.autocast(
+                    device_type=device.type, dtype=torch.float16, enabled=amp_enabled
+                ):
+                    out = model(**inputs)
+                    loss = out["loss"] / cfg.grad_accum_steps
+
+                scaler.scale(loss).backward()
+                running_loss += float(out["loss"].item())
+                n_batches += 1
+
+                if step % cfg.grad_accum_steps == 0 or step == len(train_loader):
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    scheduler.step()
+
+                if step % 50 == 0:
+                    pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
+
+            train_loss = running_loss / max(n_batches, 1)
+            val_candidates, val_loss = predict_candidates(
+                model=model,
+                dialogues=val_dialogues,
+                features=val_features,
+                collator=collator,
+                device=device,
+                batch_size=cfg.eval_batch_size,
+                use_fp16=cfg.fp16,
+                max_answer_tokens=cfg.max_answer_tokens,
+                n_best=cfg.n_best,
+                enforce_same_message=cfg.enforce_same_message,
+                num_workers=cfg.num_workers,
+            )
+            val_preds = apply_threshold(
+                val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
+            )
+            val_metrics, _ = compute_metrics(val_verticals, val_targets, val_preds)
+
+            epoch_log = {
+                "train_loss": train_loss,
+                "val_macro_f1": val_metrics["macro_f1"],
+                **{f"val_{k}": v for k, v in val_metrics.items() if k != "macro_f1"},
+            }
+            if val_loss is not None:
+                epoch_log["val_loss"] = val_loss
+            mlflow.log_metrics(epoch_log, step=epoch)
+
+            print(
+                f"Epoch {epoch}/{cfg.epochs} | train_loss={train_loss:.4f} | "
+                f"val_macro_f1={val_metrics['macro_f1']:.4f} | "
+                + " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
+                flush=True,
+            )
+
+            if val_metrics["macro_f1"] > best_macro_f1:
+                best_macro_f1 = val_metrics["macro_f1"]
+                best_epoch = epoch
+                model.save_checkpoint(best_model_dir)
+                tokenizer.save_pretrained(best_model_dir)
+
+        train_seconds = time.perf_counter() - t0
+        mlflow.log_metric("train_seconds", train_seconds)
+        mlflow.log_metric("best_epoch", best_epoch)
+
+        # Final evaluation from best checkpoint.
+        best_model = ExtractivePriceModel.load_checkpoint(best_model_dir, map_location=device)
+        best_model.to(device)
+        val_candidates, _ = predict_candidates(
+            model=best_model,
+            dialogues=val_dialogues,
+            features=val_features,
+            collator=collator,
+            device=device,
+            batch_size=cfg.eval_batch_size,
+            use_fp16=cfg.fp16,
+            max_answer_tokens=cfg.max_answer_tokens,
+            n_best=cfg.n_best,
+            enforce_same_message=cfg.enforce_same_message,
+            num_workers=cfg.num_workers,
+        )
+
+        final_preds = apply_threshold(
+            val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
+        )
+        final_metrics, final_stats = compute_metrics(val_verticals, val_targets, final_preds)
+        mlflow.log_metrics(final_metrics)
+
+        for v, st in final_stats.items():
+            mlflow.log_metrics(
+                {
+                    f"precision_{v}": st.precision,
+                    f"recall_{v}": st.recall,
+                    f"fp_on_none_{v}": float(st.fp_on_none),
+                    f"wrong_span_{v}": float(st.wrong_span_on_pos),
+                    f"missed_pos_{v}": float(st.missed_pos),
+                }
+            )
+
+        tuned_thr, tuned_metrics = tune_global_threshold(
+            val_candidates, val_verticals, val_targets, cls_weight=cfg.cls_score_weight
+        )
+        mlflow.log_metrics(
+            {
+                "tuned_threshold": tuned_thr,
+                "tuned_macro_f1": tuned_metrics["macro_f1"],
+                **{f"tuned_{k}": v for k, v in tuned_metrics.items() if k != "macro_f1"},
+            }
+        )
+
+        # Save detailed val predictions and errors for inspection.
+        val_pred_df = pd.DataFrame(
+            {
+                "chat_id": [c.chat_id for c in val_candidates],
+                "vertical": val_verticals,
+                "target": val_targets,
+                "pred": final_preds,
+                "candidate": [c.text for c in val_candidates],
+                "margin": [c.margin for c in val_candidates],
+                "cls_logit": [c.cls_logit for c in val_candidates],
+            }
+        )
+        val_pred_path = output_dir / "val_predictions.csv"
+        val_pred_df.to_csv(val_pred_path, index=False, encoding="utf-8")
+        mlflow.log_artifact(str(val_pred_path))
+
+        val_errors_path = output_dir / "val_errors.csv"
+        val_pred_df[val_pred_df["target"] != val_pred_df["pred"]].to_csv(
+            val_errors_path, index=False, encoding="utf-8"
+        )
+        mlflow.log_artifact(str(val_errors_path))
+
+        summary = {
+            "best_epoch": best_epoch,
+            "train_seconds": round(train_seconds, 1),
+            "default_threshold_metrics": final_metrics,
+            "tuned_threshold": tuned_thr,
+            "tuned_metrics": tuned_metrics,
+            "per_vertical_stats": {v: asdict(st) for v, st in final_stats.items()},
+        }
+        summary_path = output_dir / "metrics_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        mlflow.log_artifact(str(summary_path))
+
+        if cfg.generate_test_predictions and Path(cfg.test_path).exists():
+            test_df = load_csv(cfg.test_path, is_test=True)
+            test_dialogues = format_dataframe(
+                test_df,
+                collapse_media_spam=cfg.collapse_media_spam,
+                include_vertical=cfg.include_vertical,
+            )
+            test_features, _ = build_qa_features(
+                test_dialogues,
+                tokenizer=tokenizer,
+                max_length=cfg.max_length,
+                stride=cfg.stride,
+                is_train=False,
+                mask_seller_logits=cfg.mask_seller_logits,
+            )
+            test_candidates, _ = predict_candidates(
+                model=best_model,
+                dialogues=test_dialogues,
+                features=test_features,
+                collator=collator,
+                device=device,
+                batch_size=cfg.eval_batch_size,
+                use_fp16=cfg.fp16,
+                max_answer_tokens=cfg.max_answer_tokens,
+                n_best=cfg.n_best,
+                enforce_same_message=cfg.enforce_same_message,
+                num_workers=cfg.num_workers,
+            )
+            test_preds = apply_threshold(
+                test_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
+            )
+            sub_df = pd.DataFrame(
+                {
+                    "chat_id": test_df["chat_id"].astype(str),
+                    "target_price": test_preds,
+                }
+            )
+            validate_submission(sub_df, test_df)
+            answer_path = output_dir / "answer.csv"
+            sub_df.to_csv(answer_path, index=False, encoding="utf-8")
+            mlflow.log_artifact(str(answer_path))
+
+            pos_rate = float((sub_df["target_price"] != "NONE").mean())
+            mlflow.log_metric("test_positive_rate", pos_rate)
+
+        print("\n=== FINAL BEST CHECKPOINT RESULTS ===", flush=True)
+        print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+        return final_metrics
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train extractive QA model for Avito price task.")
+    parser.add_argument("--config", type=Path, required=True, help="Path to YAML config.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = TrainConfig.from_yaml(args.config)
+    train_and_evaluate(cfg, config_path=args.config)
+
+
+if __name__ == "__main__":
+    main()

@@ -8,13 +8,19 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "accelerate>=1.0.0",
     "mlflow>=3.18.1",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
+    "protobuf>=5.0.0",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
+    "safetensors>=0.4.0",
     "scikit-learn>=1.10.0",
+    "sentencepiece>=0.2.0",
+    "torch>=2.5.0",
     "tqdm>=4.70.1",
+    "transformers>=4.48.0",
 ]
 
 [project.scripts]
