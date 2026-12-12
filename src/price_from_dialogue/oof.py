@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -27,10 +29,11 @@ from price_from_dialogue.data import (
     build_qa_features,
     deduplicate_train,
     format_dataframe,
+    format_dialogue,
     load_csv,
 )
 from price_from_dialogue.decoding import DialogueCandidatePool, SpanCandidate, apply_threshold
-from price_from_dialogue.metrics import NONE_LABEL, VERTICALS, compute_metrics
+from price_from_dialogue.metrics import NONE_LABEL, VERTICALS, compute_metrics, validate_submission
 from price_from_dialogue.model import ExtractivePriceModel
 from price_from_dialogue.plots import save_learning_curves
 from price_from_dialogue.tracking import start_run
@@ -51,7 +54,7 @@ def make_grouped_stratified_folds(
     """Stratify by (vertical, has_price) while keeping identical payloads in the same fold."""
     has_target = (df["target"] != NONE_LABEL).astype(int).astype(str)
     strat_key = df["vertical"].astype(str) + "_" + has_target
-    groups = df["payload"].astype(str)
+    groups = df["payload"].astype(str).map(lambda s: re.sub(r"\s+", " ", s.strip().lower()))
     sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     folds = pd.Series(-1, index=df.index, dtype=int)
     for fold_idx, (_, val_idx) in enumerate(sgkf.split(df, strat_key, groups)):
@@ -417,6 +420,9 @@ def run_oof_training(
                             tokenizer.save_pretrained(best_dir)
                         model.train()
 
+            (fold_dir / "epoch_history.json").write_text(
+                json.dumps(epoch_history, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
             best_model = ExtractivePriceModel.load_checkpoint(best_dir, map_location=device).to(
                 device
             )
@@ -478,6 +484,11 @@ def run_oof_training(
                 )
                 save_candidate_pools(test_pools, test_cand_path)
 
+        del model, best_model, optimizer, scheduler, scaler, train_loader
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     # Combine completed folds into full OOF + averaged val/test candidate pools.
     all_oof_map: dict[str, DialogueCandidatePool] = {}
     val_fold_pools: list[list[DialogueCandidatePool]] = []
@@ -490,8 +501,19 @@ def run_oof_training(
         if not f_oof.exists():
             continue
         completed_folds.append(f_idx)
-        for p in load_candidate_pools(f_oof):
+        f_pools = load_candidate_pools(f_oof)
+        for p in f_pools:
             all_oof_map[p.chat_id] = p
+        if f"fold_{f_idx}" not in fold_metrics:
+            va_part_df = train_df[train_df["fold"] == f_idx]
+            ordered_f_pools = [all_oof_map[str(cid)] for cid in va_part_df["chat_id"]]
+            f_preds = apply_threshold(
+                [p.top1 for p in ordered_f_pools], threshold=0.0, cls_weight=cfg.cls_score_weight
+            )
+            f_m, _ = compute_metrics(
+                list(va_part_df["vertical"]), list(va_part_df["target"]), f_preds
+            )
+            fold_metrics[f"fold_{f_idx}"] = f_m
         f_val = f_dir / f"val_candidates_top{top_k}.jsonl"
         if f_val.exists():
             val_fold_pools.append(load_candidate_pools(f_val))
@@ -510,10 +532,89 @@ def run_oof_training(
         oof_preds = apply_threshold(
             [p.top1 for p in ordered_oof], threshold=0.0, cls_weight=cfg.cls_score_weight
         )
-        oof_metrics, _ = compute_metrics(
+        oof_metrics, oof_stats = compute_metrics(
             list(train_df["vertical"]), list(train_df["target"]), oof_preds
         )
         summary["full_oof_metrics"] = oof_metrics
+        summary["full_oof_breakdown"] = {v: asdict(s) for v, s in oof_stats.items()}
+
+        oracle_preds = []
+        for target, pool in zip(train_df["target"], ordered_oof, strict=True):
+            if target == NONE_LABEL:
+                oracle_preds.append(NONE_LABEL)
+            elif any(c.text == target for c in pool.candidates):
+                oracle_preds.append(target)
+            else:
+                oracle_preds.append(NONE_LABEL)
+        oracle_metrics, _ = compute_metrics(
+            list(train_df["vertical"]), list(train_df["target"]), oracle_preds
+        )
+        summary["oof_oracle_top_k_metrics"] = oracle_metrics
+
+        oof_rows: list[dict[str, Any]] = []
+        error_rows: list[dict[str, Any]] = []
+        for row, pool, pred in zip(
+            train_df.itertuples(index=False), ordered_oof, oof_preds, strict=True
+        ):
+            top1 = pool.top1
+            top2 = pool.candidates[1] if len(pool.candidates) > 1 else None
+            top3 = pool.candidates[2] if len(pool.candidates) > 2 else None
+            target = str(row.target)
+            if pred == target:
+                err_type = "ok"
+            elif target == NONE_LABEL:
+                err_type = "fp_on_none"
+            elif pred == NONE_LABEL:
+                err_type = "missed_pos"
+            else:
+                err_type = "wrong_span_on_pos"
+
+            in_topk = target == NONE_LABEL or any(c.text == target for c in pool.candidates)
+            rec = {
+                "chat_id": str(row.chat_id),
+                "vertical": str(row.vertical),
+                "fold": int(row.fold),
+                "target": target,
+                "pred": pred,
+                "is_error": int(pred != target),
+                "error_type": err_type,
+                "target_in_topk": int(in_topk),
+                "top1_text": top1.text,
+                "top1_margin": round(float(top1.margin), 4),
+                "cls_logit": round(float(pool.cls_logit), 4) if pool.cls_logit is not None else "",
+                "top2_text": top2.text if top2 is not None else NONE_LABEL,
+                "top2_margin": round(float(top2.margin), 4) if top2 is not None else "",
+                "top3_text": top3.text if top3 is not None else NONE_LABEL,
+                "top3_margin": round(float(top3.margin), 4) if top3 is not None else "",
+            }
+            oof_rows.append(rec)
+            if pred != target:
+                formatted_dlg = format_dialogue(
+                    chat_id=str(row.chat_id),
+                    vertical=str(row.vertical),
+                    payload=str(row.payload),
+                    target=target,
+                    collapse_media_spam=cfg.collapse_media_spam,
+                    include_vertical=False,
+                )
+                error_rows.append({**rec, "dialogue_text": formatted_dlg.text})
+
+        oof_pred_df = pd.DataFrame(oof_rows)
+        oof_pred_df.to_csv(output_dir / "oof_predictions.csv", index=False, encoding="utf-8")
+        oof_err_df = pd.DataFrame(error_rows)
+        if not oof_err_df.empty:
+            oof_err_df = oof_err_df.sort_values(
+                ["vertical", "error_type", "top1_margin"], ascending=[True, True, False]
+            )
+        oof_err_df.to_csv(output_dir / "oof_errors.csv", index=False, encoding="utf-8")
+        services_err_df = (
+            oof_err_df[oof_err_df["vertical"] == "Services"]
+            if not oof_err_df.empty
+            else oof_err_df
+        )
+        services_err_df.to_csv(
+            output_dir / "oof_services_errors.csv", index=False, encoding="utf-8"
+        )
 
         if len(val_fold_pools) == n_folds and val_df is not None:
             merged_val = merge_fold_candidate_pools(val_fold_pools, top_k=top_k)
@@ -525,14 +626,66 @@ def run_oof_training(
                 list(val_df["vertical"]), list(val_df["target"]), val_preds
             )
             summary["fold_avg_val_metrics"] = val_metrics
+            pd.DataFrame(
+                {
+                    "chat_id": val_df["chat_id"].astype(str),
+                    "vertical": val_df["vertical"].astype(str),
+                    "target": val_df["target"].astype(str),
+                    "pred": val_preds,
+                    "top1_text": [p.top1.text for p in merged_val],
+                    "top1_margin": [round(float(p.top1.margin), 4) for p in merged_val],
+                }
+            ).to_csv(output_dir / "val_predictions.csv", index=False, encoding="utf-8")
 
-        if len(test_fold_pools) == n_folds:
+        if len(test_fold_pools) == n_folds and test_df is not None:
             merged_test = merge_fold_candidate_pools(test_fold_pools, top_k=top_k)
             save_candidate_pools(merged_test, output_dir / f"test_candidates_top{top_k}.jsonl")
+            test_preds = apply_threshold(
+                [p.top1 for p in merged_test], threshold=0.0, cls_weight=cfg.cls_score_weight
+            )
+            sub_df = pd.DataFrame(
+                {"chat_id": test_df["chat_id"].astype(str), "target_price": test_preds}
+            )
+            validate_submission(sub_df, list(test_df["chat_id"].astype(str)))
+            sub_df.to_csv(output_dir / "answer.csv", index=False, encoding="utf-8")
 
-    (output_dir / "oof_summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+        (output_dir / "oof_summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+        summary_params = cfg.flat_params()
+        summary_params["n_folds"] = n_folds
+        if extra_train_path is not None:
+            summary_params["extra_train_path"] = str(extra_train_path)
+        summary_metrics: dict[str, float] = {
+            **oof_metrics,
+            "oof_oracle_top_k_macro_f1": oracle_metrics["macro_f1"],
+            "oof_total_errors": float(len(error_rows)),
+            "oof_services_errors": float(len(services_err_df)),
+        }
+        for v, s in oof_stats.items():
+            summary_metrics[f"oof_fp_{v}"] = float(s.fp_on_none)
+            summary_metrics[f"oof_fn_{v}"] = float(s.missed_pos)
+            summary_metrics[f"oof_wrong_span_{v}"] = float(s.wrong_span_on_pos)
+        if "fold_avg_val_metrics" in summary:
+            for k, v in summary["fold_avg_val_metrics"].items():
+                summary_metrics[f"fold_avg_val_{k}"] = float(v)
+
+        with start_run(
+            run_name=f"{cfg.run_name}_summary",
+            experiment_name=cfg.experiment_name,
+            params=summary_params,
+            tags={"model_name": cfg.model.model_name, "task": "extractive_qa_oof_summary"},
+        ):
+            mlflow.log_metrics(summary_metrics)
+            mlflow.log_artifact(str(output_dir / "oof_summary.json"))
+            mlflow.log_artifact(str(output_dir / "folds.csv"))
+            mlflow.log_artifact(str(output_dir / "oof_errors.csv"))
+            mlflow.log_artifact(str(output_dir / "oof_services_errors.csv"))
+    else:
+        (output_dir / "oof_summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
     return summary
 
 
