@@ -17,7 +17,7 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
+from transformers import Adafactor, AutoTokenizer, get_cosine_schedule_with_warmup
 
 from price_from_dialogue.data import (
     FormattedDialogue,
@@ -68,10 +68,12 @@ class TrainConfig:
     grad_accum_steps: int = 2
     learning_rate: float = 3e-5
     head_lr_mult: float = 5.0
+    optimizer_name: str = "adamw"
     weight_decay: float = 0.01
     warmup_ratio: float = 0.1
     max_grad_norm: float = 1.0
     fp16: bool = True
+    grad_scaler_init_scale: float = 2048.0
     seed: int = 42
     num_workers: int = 2
     log_every_steps: int = 50
@@ -109,7 +111,9 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def build_optimizer(model: ExtractivePriceModel, cfg: TrainConfig) -> torch.optim.AdamW:
+def build_optimizer(
+    model: ExtractivePriceModel, cfg: TrainConfig
+) -> torch.optim.Optimizer:
     no_decay = ("bias", "LayerNorm.weight", "layer_norm.weight", "norm.weight")
     encoder_decay, encoder_no_decay = [], []
     head_decay, head_no_decay = [], []
@@ -132,6 +136,14 @@ def build_optimizer(model: ExtractivePriceModel, cfg: TrainConfig) -> torch.opti
         {"params": head_no_decay, "lr": head_lr, "weight_decay": 0.0},
     ]
     groups = [g for g in groups if g["params"]]
+    if cfg.optimizer_name.lower() == "adafactor":
+        return Adafactor(
+            groups,
+            lr=cfg.learning_rate,
+            scale_parameter=False,
+            relative_step=False,
+            warmup_init=False,
+        )
     return torch.optim.AdamW(groups)
 
 
@@ -293,7 +305,9 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
     amp_enabled = cfg.fp16 and device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    scaler = torch.amp.GradScaler(
+        "cuda", init_scale=cfg.grad_scaler_init_scale, enabled=amp_enabled
+    )
 
     val_verticals = list(val_df["vertical"])
     val_targets = list(val_df["target"])
