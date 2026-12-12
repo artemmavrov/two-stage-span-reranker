@@ -25,11 +25,12 @@ class SpanCandidate:
 
 
 def clean_span_text(text: str) -> str:
-    """Trim whitespace, leading filler prepositions, and trailing non-dot punctuation."""
+    """Trim whitespace, filler prefixes, leading dashes, and non-abbreviation trailing punct."""
     s = text.strip()
     s = _LEADING_PREFIX_RE.sub("", s).strip()
-    s = s.lstrip("([{\"'«")
+    s = s.lstrip("([{\"'«-–—")
     s = s.rstrip("?!,;:])}\"'»")
+    s = re.sub(r"(?<=\d)\.$", "", s)
     return s.strip()
 
 

@@ -74,6 +74,9 @@ class ExtractivePriceModel(nn.Module):
         if hasattr(self.encoder, "set_use_kernels"):
             self.encoder.set_use_kernels(False)
 
+        # Ensure fp32 master weights for PyTorch AMP GradScaler (e.g., fp16 checkpoints).
+        self.encoder.float()
+
         if cfg.gradient_checkpointing:
             self.encoder.gradient_checkpointing_enable()
 

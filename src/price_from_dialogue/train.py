@@ -574,6 +574,20 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             test_preds = apply_threshold(
                 test_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
             )
+            test_pred_df = pd.DataFrame(
+                {
+                    "chat_id": [c.chat_id for c in test_candidates],
+                    "vertical": list(test_df["vertical"]),
+                    "pred": test_preds,
+                    "candidate": [c.text for c in test_candidates],
+                    "margin": [c.margin for c in test_candidates],
+                    "cls_logit": [c.cls_logit for c in test_candidates],
+                }
+            )
+            test_pred_path = output_dir / "test_predictions.csv"
+            test_pred_df.to_csv(test_pred_path, index=False, encoding="utf-8")
+            mlflow.log_artifact(str(test_pred_path))
+
             sub_df = pd.DataFrame(
                 {
                     "chat_id": test_df["chat_id"].astype(str),
