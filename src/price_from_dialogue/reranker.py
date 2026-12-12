@@ -41,6 +41,8 @@ class RerankerConfig:
     run_name: str = "reranker_catboost"
     experiment_name: str = "price_from_dialogue"
     mode: str = "query_softmax"  # "query_softmax" or "factored"
+    use_residual_baseline: bool = False
+    feature_set: str = "full"  # "full" or "compact"
     softmax_temperature: float = 3.0
     model_weights: dict[str, float] = field(default_factory=dict)
     vertical_weights: dict[str, float] = field(
@@ -382,8 +384,29 @@ def build_candidate_feature_frame(
     return pd.DataFrame(rows)
 
 
-def get_feature_columns(feat_df: pd.DataFrame) -> list[str]:
-    return [c for c in feat_df.columns if c not in META_COLUMNS]
+def get_feature_columns(feat_df: pd.DataFrame, feature_set: str = "full") -> list[str]:
+    all_cols = [c for c in feat_df.columns if c not in META_COLUMNS]
+    if feature_set != "compact":
+        return all_cols
+    drop_suffixes = (
+        "_span_score",
+        "_cls_logit",
+        "_in_topk",
+        "_is_top1_raw",
+        "_gap_to_top1",
+        "_gap_to_2nd",
+    )
+    compact: list[str] = []
+    for c in all_cols:
+        if c.startswith("m") and c[1:2].isdigit() and c.endswith(drop_suffixes):
+            continue
+        compact.append(c)
+    return compact
+
+
+def _residual_baseline(feat_df: pd.DataFrame) -> np.ndarray:
+    probs = np.clip(feat_df["weighted_prob"].to_numpy(dtype=np.float64), 1e-6, 1.0)
+    return np.log(probs)
 
 
 def _make_group_weights(feat_df: pd.DataFrame, vertical_weights: dict[str, float]) -> np.ndarray:
@@ -454,12 +477,17 @@ def _fit_query_softmax_fold(
     va_clean = _filter_trainable_groups(val_df)
 
     cat_indices = [feature_cols.index(c) for c in CAT_FEATURE_NAMES if c in feature_cols]
+    tr_base = _residual_baseline(tr_clean) if cfg.use_residual_baseline else None
+    va_eval_base = _residual_baseline(va_clean) if cfg.use_residual_baseline else None
+    va_pred_base = _residual_baseline(val_df) if cfg.use_residual_baseline else None
+
     tr_pool = Pool(
         data=tr_clean[feature_cols],
         label=tr_clean["is_target"].astype(np.float32),
         group_id=tr_clean["chat_id"].astype(str),
         weight=_make_group_weights(tr_clean, cfg.vertical_weights),
         cat_features=cat_indices,
+        baseline=tr_base,
     )
     va_pool_eval = Pool(
         data=va_clean[feature_cols],
@@ -467,11 +495,13 @@ def _fit_query_softmax_fold(
         group_id=va_clean["chat_id"].astype(str),
         weight=_make_group_weights(va_clean, cfg.vertical_weights),
         cat_features=cat_indices,
+        baseline=va_eval_base,
     )
     va_pool_pred = Pool(
         data=val_df[feature_cols],
         group_id=val_df["chat_id"].astype(str),
         cat_features=cat_indices,
+        baseline=va_pred_base,
     )
 
     model = CatBoostRanker(
@@ -615,16 +645,19 @@ def predict_with_models(
     models: list[Any],
     feature_cols: list[str],
     mode: str,
+    use_residual_baseline: bool = False,
 ) -> np.ndarray:
     """Average candidate scores across a list of fold models."""
     cat_indices = [feature_cols.index(c) for c in CAT_FEATURE_NAMES if c in feature_cols]
     accum = np.zeros(len(feat_df), dtype=np.float64)
 
     if mode == "query_softmax":
+        base = _residual_baseline(feat_df) if use_residual_baseline else None
         pool = Pool(
             data=feat_df[feature_cols],
             group_id=feat_df["chat_id"].astype(str),
             cat_features=cat_indices,
+            baseline=base,
         )
         for m in models:
             accum += np.asarray(m.predict(pool), dtype=np.float64)
@@ -815,7 +848,7 @@ def run_reranker_cv(
     output_dir.mkdir(parents=True, exist_ok=True)
     model_names = list(model_pools.keys())
     feat_df = build_candidate_feature_frame(dialogue_df, model_pools, cfg)
-    feature_cols = get_feature_columns(feat_df)
+    feature_cols = get_feature_columns(feat_df, feature_set=cfg.feature_set)
 
     chat_ids = list(dialogue_df["chat_id"].astype(str))
     verticals = list(dialogue_df["vertical"])
@@ -871,7 +904,13 @@ def run_reranker_cv(
         fold_models.append(model)
 
         if cfg.tune_none_bias:
-            tr_scores = predict_with_models(tr_feat, [model], feature_cols, cfg.mode)
+            tr_scores = predict_with_models(
+                tr_feat,
+                [model],
+                feature_cols,
+                cfg.mode,
+                use_residual_baseline=cfg.use_residual_baseline,
+            )
             tr_dlg_df = dialogue_df.iloc[tr_idx].reset_index(drop=True)
             bias, _ = _tune_none_bias(tr_feat, tr_scores, tr_dlg_df)
             fold_biases.append(bias)
@@ -945,7 +984,13 @@ def run_reranker_cv(
     test_pos_rate: float | None = None
     if test_df is not None and test_model_pools is not None:
         test_feat_df = build_candidate_feature_frame(test_df, test_model_pools, cfg)
-        test_scores = predict_with_models(test_feat_df, fold_models, feature_cols, cfg.mode)
+        test_scores = predict_with_models(
+            test_feat_df,
+            fold_models,
+            feature_cols,
+            cfg.mode,
+            use_residual_baseline=cfg.use_residual_baseline,
+        )
         mean_bias = float(np.mean(fold_biases)) if cfg.tune_none_bias else 0.0
         test_cids = list(test_df["chat_id"].astype(str))
         test_preds = _select_predictions_from_scores(
@@ -989,6 +1034,8 @@ def run_reranker_cv(
     if log_mlflow:
         params: dict[str, Any] = {
             "mode": cfg.mode,
+            "use_residual_baseline": cfg.use_residual_baseline,
+            "feature_set": cfg.feature_set,
             "models": ",".join(model_names),
             "n_models": len(model_names),
             "n_features": len(feature_cols),
@@ -1060,7 +1107,7 @@ def train_reranker_oof_to_val(
     model_names = list(train_oof_pools.keys())
     tr_feat_all = build_candidate_feature_frame(train_df, train_oof_pools, cfg)
     va_feat_all = build_candidate_feature_frame(val_df, val_model_pools, cfg)
-    feature_cols = get_feature_columns(tr_feat_all)
+    feature_cols = get_feature_columns(tr_feat_all, feature_set=cfg.feature_set)
 
     strat_key = (
         train_df["vertical"].astype(str)
@@ -1110,7 +1157,13 @@ def train_reranker_oof_to_val(
         none_bias, _ = _tune_none_bias(tr_feat_all, oof_scores, train_df)
 
     # Evaluate cleanly on untouched holdout val.
-    val_scores = predict_with_models(va_feat_all, fold_models, feature_cols, cfg.mode)
+    val_scores = predict_with_models(
+        va_feat_all,
+        fold_models,
+        feature_cols,
+        cfg.mode,
+        use_residual_baseline=cfg.use_residual_baseline,
+    )
     val_cids = list(val_df["chat_id"].astype(str))
     val_verticals = list(val_df["vertical"])
     val_targets = list(val_df["target"])
@@ -1153,7 +1206,13 @@ def train_reranker_oof_to_val(
     answer_path: Path | None = None
     if test_df is not None and test_model_pools is not None:
         test_feat_df = build_candidate_feature_frame(test_df, test_model_pools, cfg)
-        test_scores = predict_with_models(test_feat_df, fold_models, feature_cols, cfg.mode)
+        test_scores = predict_with_models(
+            test_feat_df,
+            fold_models,
+            feature_cols,
+            cfg.mode,
+            use_residual_baseline=cfg.use_residual_baseline,
+        )
         test_cids = list(test_df["chat_id"].astype(str))
         test_preds = _select_predictions_from_scores(
             test_feat_df, test_scores, test_cids, none_bias=none_bias
