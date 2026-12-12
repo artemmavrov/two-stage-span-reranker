@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import random
 import time
@@ -37,6 +38,7 @@ from price_from_dialogue.decoding import (
 )
 from price_from_dialogue.metrics import VERTICALS, compute_metrics, validate_submission
 from price_from_dialogue.model import ExtractivePriceModel, ModelConfig
+from price_from_dialogue.plots import save_learning_curves
 from price_from_dialogue.tracking import start_run
 
 
@@ -69,6 +71,7 @@ class TrainConfig:
     fp16: bool = True
     seed: int = 42
     num_workers: int = 2
+    log_every_steps: int = 50
 
     max_answer_tokens: int = 16
     n_best: int = 20
@@ -208,6 +211,17 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     output_dir = Path(cfg.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    logger = logging.getLogger(f"price_from_dialogue.{cfg.run_name}")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    fmt = logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S")
+    fh = logging.FileHandler(output_dir / "train.log", mode="w", encoding="utf-8")
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    logger.addHandler(fh)
+    logger.addHandler(sh)
+
     train_df_raw = load_csv(cfg.train_path, is_test=False)
     train_df, dedup_stats = deduplicate_train(train_df_raw)
     val_df = load_csv(cfg.val_path, is_test=False)
@@ -300,12 +314,18 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             mlflow.log_artifact(str(config_path))
 
         t0 = time.perf_counter()
+        global_opt_step = 0
+        epoch_history: list[dict[str, float]] = []
+        step_history: list[tuple[int, float]] = []
+
         for epoch in range(1, cfg.epochs + 1):
             model.train()
             batch_sampler.set_epoch(epoch)
             optimizer.zero_grad(set_to_none=True)
 
             running_loss = 0.0
+            window_loss = 0.0
+            window_batches = 0
             n_batches = 0
             pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{cfg.epochs}", leave=False)
 
@@ -318,16 +338,35 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                     loss = out["loss"] / cfg.grad_accum_steps
 
                 scaler.scale(loss).backward()
-                running_loss += float(out["loss"].item())
+                raw_loss = float(out["loss"].item())
+                running_loss += raw_loss
+                window_loss += raw_loss
+                window_batches += 1
                 n_batches += 1
 
                 if step % cfg.grad_accum_steps == 0 or step == len(train_loader):
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                    scale_before = scaler.get_scale() if amp_enabled else 1.0
                     scaler.step(optimizer)
                     scaler.update()
                     optimizer.zero_grad(set_to_none=True)
-                    scheduler.step()
+                    if not amp_enabled or scaler.get_scale() >= scale_before:
+                        scheduler.step()
+                    global_opt_step += 1
+
+                    if cfg.log_every_steps > 0 and global_opt_step % cfg.log_every_steps == 0:
+                        avg_win_loss = window_loss / max(window_batches, 1)
+                        step_history.append((global_opt_step, avg_win_loss))
+                        mlflow.log_metrics(
+                            {
+                                "train_loss_step": avg_win_loss,
+                                "learning_rate": float(optimizer.param_groups[0]["lr"]),
+                            },
+                            step=global_opt_step,
+                        )
+                        window_loss = 0.0
+                        window_batches = 0
 
                 if step % 50 == 0:
                     pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
@@ -351,7 +390,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             )
             val_metrics, _ = compute_metrics(val_verticals, val_targets, val_preds)
 
-            epoch_log = {
+            epoch_log: dict[str, float] = {
                 "train_loss": train_loss,
                 "val_macro_f1": val_metrics["macro_f1"],
                 **{f"val_{k}": v for k, v in val_metrics.items() if k != "macro_f1"},
@@ -360,11 +399,26 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 epoch_log["val_loss"] = val_loss
             mlflow.log_metrics(epoch_log, step=epoch)
 
-            print(
-                f"Epoch {epoch}/{cfg.epochs} | train_loss={train_loss:.4f} | "
-                f"val_macro_f1={val_metrics['macro_f1']:.4f} | "
-                + " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
-                flush=True,
+            epoch_row = {"epoch": float(epoch), **epoch_log}
+            epoch_history.append(epoch_row)
+            history_csv = output_dir / "epoch_history.csv"
+            pd.DataFrame(epoch_history).to_csv(history_csv, index=False, encoding="utf-8")
+            curves_png = save_learning_curves(
+                epoch_history=epoch_history,
+                output_path=output_dir / "learning_curves.png",
+                step_history=step_history or None,
+                title=f"Learning Curves — {cfg.run_name}",
+            )
+            mlflow.log_artifact(str(curves_png))
+            mlflow.log_artifact(str(history_csv))
+
+            logger.info(
+                "Epoch %d/%d | train_loss=%.4f | val_macro_f1=%.4f | %s",
+                epoch,
+                cfg.epochs,
+                train_loss,
+                val_metrics["macro_f1"],
+                " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
             )
 
             if val_metrics["macro_f1"] > best_macro_f1:
