@@ -57,9 +57,11 @@ class TrainConfig:
     stride: int = 128
     collapse_media_spam: bool = True
     include_vertical: bool = True
+    pair_vertical: bool = False
     mask_seller_logits: bool = True
 
     epochs: int = 5
+    evals_per_epoch: int = 1
     batch_size: int = 16
     eval_batch_size: int = 32
     grad_accum_steps: int = 2
@@ -230,15 +232,18 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     collator = QADataCollator(pad_token_id=pad_token_id, pad_to_multiple_of=8)
 
+    use_inline_vertical = cfg.include_vertical and not cfg.pair_vertical
+    use_pair_vertical = cfg.include_vertical and cfg.pair_vertical
+
     train_dialogues = format_dataframe(
         train_df,
         collapse_media_spam=cfg.collapse_media_spam,
-        include_vertical=cfg.include_vertical,
+        include_vertical=use_inline_vertical,
     )
     val_dialogues = format_dataframe(
         val_df,
         collapse_media_spam=cfg.collapse_media_spam,
-        include_vertical=cfg.include_vertical,
+        include_vertical=use_inline_vertical,
     )
 
     train_features, train_feat_stats = build_qa_features(
@@ -248,6 +253,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         stride=cfg.stride,
         is_train=True,
         mask_seller_logits=cfg.mask_seller_logits,
+        pair_vertical=use_pair_vertical,
     )
     val_features, val_feat_stats = build_qa_features(
         val_dialogues,
@@ -256,6 +262,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         stride=cfg.stride,
         is_train=False,
         mask_seller_logits=cfg.mask_seller_logits,
+        pair_vertical=use_pair_vertical,
     )
 
     lengths = [len(f.input_ids) for f in train_features]
@@ -295,7 +302,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         params["gpu_name"] = torch.cuda.get_device_name(0)
 
     best_macro_f1 = -1.0
-    best_epoch = -1
+    best_epoch = -1.0
     best_model_dir = output_dir / "best_model"
 
     with start_run(
@@ -315,8 +322,14 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
 
         t0 = time.perf_counter()
         global_opt_step = 0
+        eval_counter = 0
         epoch_history: list[dict[str, float]] = []
         step_history: list[tuple[int, float]] = []
+        evals_per_ep = max(int(cfg.evals_per_epoch), 1)
+        n_loader = len(train_loader)
+        eval_step_points = sorted(
+            {max(1, round(n_loader * k / evals_per_ep)) for k in range(1, evals_per_ep + 1)}
+        )
 
         for epoch in range(1, cfg.epochs + 1):
             model.train()
@@ -324,6 +337,8 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             optimizer.zero_grad(set_to_none=True)
 
             running_loss = 0.0
+            eval_window_loss = 0.0
+            eval_window_batches = 0
             window_loss = 0.0
             window_batches = 0
             n_batches = 0
@@ -340,11 +355,13 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 scaler.scale(loss).backward()
                 raw_loss = float(out["loss"].item())
                 running_loss += raw_loss
+                eval_window_loss += raw_loss
+                eval_window_batches += 1
                 window_loss += raw_loss
                 window_batches += 1
                 n_batches += 1
 
-                if step % cfg.grad_accum_steps == 0 or step == len(train_loader):
+                if step % cfg.grad_accum_steps == 0 or step == n_loader:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                     scale_before = scaler.get_scale() if amp_enabled else 1.0
@@ -371,61 +388,70 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 if step % 50 == 0:
                     pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
 
-            train_loss = running_loss / max(n_batches, 1)
-            val_candidates, val_loss = predict_candidates(
-                model=model,
-                dialogues=val_dialogues,
-                features=val_features,
-                collator=collator,
-                device=device,
-                batch_size=cfg.eval_batch_size,
-                use_fp16=cfg.fp16,
-                max_answer_tokens=cfg.max_answer_tokens,
-                n_best=cfg.n_best,
-                enforce_same_message=cfg.enforce_same_message,
-                num_workers=cfg.num_workers,
-            )
-            val_preds = apply_threshold(
-                val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
-            )
-            val_metrics, _ = compute_metrics(val_verticals, val_targets, val_preds)
+                if step in eval_step_points:
+                    eval_counter += 1
+                    epoch_frac = round((epoch - 1) + step / n_loader, 2)
+                    seg_loss = eval_window_loss / max(eval_window_batches, 1)
+                    eval_window_loss = 0.0
+                    eval_window_batches = 0
 
-            epoch_log: dict[str, float] = {
-                "train_loss": train_loss,
-                "val_macro_f1": val_metrics["macro_f1"],
-                **{f"val_{k}": v for k, v in val_metrics.items() if k != "macro_f1"},
-            }
-            if val_loss is not None:
-                epoch_log["val_loss"] = val_loss
-            mlflow.log_metrics(epoch_log, step=epoch)
+                    val_candidates, val_loss = predict_candidates(
+                        model=model,
+                        dialogues=val_dialogues,
+                        features=val_features,
+                        collator=collator,
+                        device=device,
+                        batch_size=cfg.eval_batch_size,
+                        use_fp16=cfg.fp16,
+                        max_answer_tokens=cfg.max_answer_tokens,
+                        n_best=cfg.n_best,
+                        enforce_same_message=cfg.enforce_same_message,
+                        num_workers=cfg.num_workers,
+                    )
+                    val_preds = apply_threshold(
+                        val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
+                    )
+                    val_metrics, _ = compute_metrics(val_verticals, val_targets, val_preds)
 
-            epoch_row = {"epoch": float(epoch), **epoch_log}
-            epoch_history.append(epoch_row)
-            history_csv = output_dir / "epoch_history.csv"
-            pd.DataFrame(epoch_history).to_csv(history_csv, index=False, encoding="utf-8")
-            curves_png = save_learning_curves(
-                epoch_history=epoch_history,
-                output_path=output_dir / "learning_curves.png",
-                step_history=step_history or None,
-                title=f"Learning Curves — {cfg.run_name}",
-            )
-            mlflow.log_artifact(str(curves_png))
-            mlflow.log_artifact(str(history_csv))
+                    epoch_log: dict[str, float] = {
+                        "epoch_frac": epoch_frac,
+                        "train_loss": seg_loss,
+                        "val_macro_f1": val_metrics["macro_f1"],
+                        **{f"val_{k}": v for k, v in val_metrics.items() if k != "macro_f1"},
+                    }
+                    if val_loss is not None:
+                        epoch_log["val_loss"] = val_loss
+                    mlflow.log_metrics(epoch_log, step=eval_counter)
 
-            logger.info(
-                "Epoch %d/%d | train_loss=%.4f | val_macro_f1=%.4f | %s",
-                epoch,
-                cfg.epochs,
-                train_loss,
-                val_metrics["macro_f1"],
-                " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
-            )
+                    epoch_row = {"epoch": epoch_frac, **epoch_log}
+                    epoch_history.append(epoch_row)
+                    history_csv = output_dir / "epoch_history.csv"
+                    pd.DataFrame(epoch_history).to_csv(history_csv, index=False, encoding="utf-8")
+                    curves_png = save_learning_curves(
+                        epoch_history=epoch_history,
+                        output_path=output_dir / "learning_curves.png",
+                        step_history=step_history or None,
+                        title=f"Learning Curves — {cfg.run_name}",
+                    )
+                    mlflow.log_artifact(str(curves_png))
+                    mlflow.log_artifact(str(history_csv))
 
-            if val_metrics["macro_f1"] > best_macro_f1:
-                best_macro_f1 = val_metrics["macro_f1"]
-                best_epoch = epoch
-                model.save_checkpoint(best_model_dir)
-                tokenizer.save_pretrained(best_model_dir)
+                    logger.info(
+                        "Epoch %.2f/%d | train_loss=%.4f | val_macro_f1=%.4f | %s",
+                        epoch_frac,
+                        cfg.epochs,
+                        seg_loss,
+                        val_metrics["macro_f1"],
+                        " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
+                    )
+
+                    if val_metrics["macro_f1"] > best_macro_f1:
+                        best_macro_f1 = val_metrics["macro_f1"]
+                        best_epoch = epoch_frac
+                        model.save_checkpoint(best_model_dir)
+                        tokenizer.save_pretrained(best_model_dir)
+
+                    model.train()
 
         train_seconds = time.perf_counter() - t0
         mlflow.log_metric("train_seconds", train_seconds)
@@ -515,7 +541,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             test_dialogues = format_dataframe(
                 test_df,
                 collapse_media_spam=cfg.collapse_media_spam,
-                include_vertical=cfg.include_vertical,
+                include_vertical=use_inline_vertical,
             )
             test_features, _ = build_qa_features(
                 test_dialogues,
@@ -524,6 +550,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 stride=cfg.stride,
                 is_train=False,
                 mask_seller_logits=cfg.mask_seller_logits,
+                pair_vertical=use_pair_vertical,
             )
             test_candidates, _ = predict_candidates(
                 model=best_model,

@@ -17,15 +17,28 @@ NEG_INF = -1e9
 class ModelConfig:
     model_name: str = "deepvk/RuModernBERT-base"
     dropout: float = 0.1
+    num_msd_samples: int = 1
+    label_smoothing: float = 0.0
     aux_cls_weight: float = 0.5
     attn_implementation: str = "sdpa"
     gradient_checkpointing: bool = False
 
 
-def _multi_target_nll(logits: torch.Tensor, target_mask: torch.Tensor) -> torch.Tensor:
+def _multi_target_nll(
+    logits: torch.Tensor,
+    target_mask: torch.Tensor,
+    valid_span_mask: torch.Tensor,
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
     log_probs = F.log_softmax(logits, dim=-1)
     masked = log_probs.masked_fill(~target_mask, float("-inf"))
-    return -torch.logsumexp(masked, dim=-1).mean()
+    nll = -torch.logsumexp(masked, dim=-1)
+    if label_smoothing > 0.0:
+        valid_lp = log_probs.masked_fill(~valid_span_mask, 0.0)
+        denom = valid_span_mask.sum(dim=-1).clamp(min=1).to(log_probs.dtype)
+        smooth_loss = -valid_lp.sum(dim=-1) / denom
+        nll = (1.0 - label_smoothing) * nll + label_smoothing * smooth_loss
+    return nll.mean()
 
 
 class ExtractivePriceModel(nn.Module):
@@ -61,7 +74,8 @@ class ExtractivePriceModel(nn.Module):
             self.encoder.gradient_checkpointing_enable()
 
         hidden_size = int(hf_config.hidden_size)
-        self.dropout = nn.Dropout(cfg.dropout)
+        n_drop = max(int(cfg.num_msd_samples), 1)
+        self.dropouts = nn.ModuleList([nn.Dropout(cfg.dropout) for _ in range(n_drop)])
         self.qa_outputs = nn.Linear(hidden_size, 2)
         self.cls_head = nn.Linear(hidden_size, 1) if cfg.aux_cls_weight > 0.0 else None
 
@@ -75,9 +89,12 @@ class ExtractivePriceModel(nn.Module):
         has_price: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        seq_out = self.dropout(outputs.last_hidden_state)
+        hidden = outputs.last_hidden_state
 
-        qa_logits = self.qa_outputs(seq_out).float()
+        qa_logits = sum(self.qa_outputs(drop(hidden)) for drop in self.dropouts) / len(
+            self.dropouts
+        )
+        qa_logits = qa_logits.float()
         start_logits = qa_logits[:, :, 0].masked_fill(~valid_span_mask, NEG_INF)
         end_logits = qa_logits[:, :, 1].masked_fill(~valid_span_mask, NEG_INF)
 
@@ -88,18 +105,30 @@ class ExtractivePriceModel(nn.Module):
 
         cls_logits: torch.Tensor | None = None
         if self.cls_head is not None:
-            cls_logits = self.cls_head(seq_out[:, 0, :]).squeeze(-1).float()
+            cls_hidden = hidden[:, 0, :]
+            cls_out = sum(self.cls_head(drop(cls_hidden)) for drop in self.dropouts) / len(
+                self.dropouts
+            )
+            cls_logits = cls_out.squeeze(-1).float()
             result["cls_logits"] = cls_logits
 
         if start_targets is not None and end_targets is not None:
-            start_loss = _multi_target_nll(start_logits, start_targets)
-            end_loss = _multi_target_nll(end_logits, end_targets)
+            eps = float(self.cfg.label_smoothing)
+            start_loss = _multi_target_nll(
+                start_logits, start_targets, valid_span_mask, label_smoothing=eps
+            )
+            end_loss = _multi_target_nll(
+                end_logits, end_targets, valid_span_mask, label_smoothing=eps
+            )
             span_loss = 0.5 * (start_loss + end_loss)
             loss = span_loss
             result["span_loss"] = span_loss
 
             if cls_logits is not None and has_price is not None:
-                cls_loss = F.binary_cross_entropy_with_logits(cls_logits, has_price.float())
+                cls_targets = has_price.float()
+                if eps > 0.0:
+                    cls_targets = cls_targets * (1.0 - eps) + 0.5 * eps
+                cls_loss = F.binary_cross_entropy_with_logits(cls_logits, cls_targets)
                 loss = loss + self.cfg.aux_cls_weight * cls_loss
                 result["cls_loss"] = cls_loss
 

@@ -25,6 +25,7 @@ def run_inference(
     batch_size: int = 32,
     collapse_media_spam: bool = True,
     include_vertical: bool = True,
+    pair_vertical: bool = False,
     mask_seller_logits: bool = True,
     max_answer_tokens: int = 16,
     n_best: int = 20,
@@ -41,7 +42,7 @@ def run_inference(
     dialogues = format_dataframe(
         test_df,
         collapse_media_spam=collapse_media_spam,
-        include_vertical=include_vertical,
+        include_vertical=(include_vertical and not pair_vertical),
     )
     features, _ = build_qa_features(
         dialogues,
@@ -50,6 +51,7 @@ def run_inference(
         stride=stride,
         is_train=False,
         mask_seller_logits=mask_seller_logits,
+        pair_vertical=(include_vertical and pair_vertical),
     )
     candidates, _ = predict_candidates(
         model=model,

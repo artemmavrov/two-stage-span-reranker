@@ -33,7 +33,7 @@ def save_learning_curves(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    epochs = [int(row["epoch"]) for row in epoch_history]
+    epochs = [float(row["epoch"]) for row in epoch_history]
     train_losses = [float(row["train_loss"]) for row in epoch_history]
     macro_f1s = [float(row["val_macro_f1"]) for row in epoch_history]
 
@@ -75,7 +75,7 @@ def save_learning_curves(
         color="#d62728",
         s=70,
         zorder=5,
-        label=f"best={macro_f1s[best_idx]:.4f} (ep {epochs[best_idx]})",
+        label=f"best={macro_f1s[best_idx]:.4f} (ep {epochs[best_idx]:g})",
     )
     for ep, val in zip(epochs, macro_f1s, strict=True):
         ax.annotate(

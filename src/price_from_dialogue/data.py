@@ -246,17 +246,33 @@ def build_qa_features(
     stride: int = 128,
     is_train: bool = True,
     mask_seller_logits: bool = True,
+    pair_vertical: bool = False,
 ) -> tuple[list[QAFeature], dict[str, int]]:
     texts = [d.text for d in dialogues]
-    encoded = tokenizer(
-        texts,
-        truncation=True,
-        max_length=max_length,
-        stride=stride,
-        return_overflowing_tokens=True,
-        return_offsets_mapping=True,
-        padding=False,
-    )
+    if pair_vertical:
+        questions = [f"Категория: {d.vertical}" for d in dialogues]
+        encoded = tokenizer(
+            questions,
+            texts,
+            truncation="only_second",
+            max_length=max_length,
+            stride=stride,
+            return_overflowing_tokens=True,
+            return_offsets_mapping=True,
+            padding=False,
+        )
+        context_seq_id = 1
+    else:
+        encoded = tokenizer(
+            texts,
+            truncation=True,
+            max_length=max_length,
+            stride=stride,
+            return_overflowing_tokens=True,
+            return_offsets_mapping=True,
+            padding=False,
+        )
+        context_seq_id = 0
 
     sample_mapping = encoded["overflow_to_sample_mapping"]
     all_input_ids = encoded["input_ids"]
@@ -305,7 +321,7 @@ def build_qa_features(
                 clipped_offsets.append((0, 0))
                 valid_span_mask.append(True)
                 continue
-            if sid is None or cs >= ce:
+            if sid != context_seq_id or cs >= ce:
                 token_msg_ids.append(-1)
                 clipped_offsets.append((0, 0))
                 valid_span_mask.append(False)
