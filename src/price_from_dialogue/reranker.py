@@ -849,38 +849,23 @@ def run_reranker_cv(
             model, va_scores = _fit_query_softmax_fold(
                 tr_feat, va_feat, feature_cols, cfg, seed=cfg.seed + fold_idx
             )
-            tr_pool_imp = Pool(
-                data=tr_feat[feature_cols],
-                label=tr_feat["is_target"].astype(np.float32),
-                group_id=tr_feat["chat_id"].astype(str),
-                cat_features=[
-                    feature_cols.index(c) for c in CAT_FEATURE_NAMES if c in feature_cols
-                ],
-            )
             feat_imp_accum += np.asarray(
-                model.get_feature_importance(tr_pool_imp), dtype=np.float64
+                model.get_feature_importance(type="PredictionValuesChange"),
+                dtype=np.float64,
             )
         elif cfg.mode == "factored":
             model, va_scores = _fit_factored_fold(
                 tr_feat, va_feat, feature_cols, cfg, seed=cfg.seed + fold_idx
             )
             span_ranker, _ = model
-            tr_spans = _filter_trainable_groups(
-                tr_feat[tr_feat["candidate_text"] != NONE_LABEL].copy()
-            )
-            imp_pool = Pool(
-                data=tr_spans[feature_cols],
-                label=tr_spans["is_target"].astype(np.float32),
-                group_id=tr_spans["chat_id"].astype(str),
-                cat_features=[
-                    feature_cols.index(c) for c in CAT_FEATURE_NAMES if c in feature_cols
-                ],
-            )
             feat_imp_accum += np.asarray(
-                span_ranker.get_feature_importance(imp_pool), dtype=np.float64
+                span_ranker.get_feature_importance(type="PredictionValuesChange"),
+                dtype=np.float64,
             )
         else:
             raise ValueError(f"Unknown reranker mode: {cfg.mode!r}")
+
+        print(f"[{cfg.run_name}] finished fold {fold_idx + 1}/{cfg.n_folds}", flush=True)
 
         oof_scores[va_mask] = va_scores
         fold_models.append(model)
@@ -1099,20 +1084,18 @@ def train_reranker_oof_to_val(
             model, va_scores = _fit_query_softmax_fold(
                 tr_feat, va_feat, feature_cols, cfg, seed=cfg.seed + fold_idx
             )
-            tr_pool_imp = Pool(
-                data=tr_feat[feature_cols],
-                label=tr_feat["is_target"].astype(np.float32),
-                group_id=tr_feat["chat_id"].astype(str),
-                cat_features=[
-                    feature_cols.index(c) for c in CAT_FEATURE_NAMES if c in feature_cols
-                ],
-            )
             feat_imp_accum += np.asarray(
-                model.get_feature_importance(tr_pool_imp), dtype=np.float64
+                model.get_feature_importance(type="PredictionValuesChange"),
+                dtype=np.float64,
             )
         else:
             model, va_scores = _fit_factored_fold(
                 tr_feat, va_feat, feature_cols, cfg, seed=cfg.seed + fold_idx
+            )
+            span_ranker, _ = model
+            feat_imp_accum += np.asarray(
+                span_ranker.get_feature_importance(type="PredictionValuesChange"),
+                dtype=np.float64,
             )
         oof_scores[va_mask] = va_scores
         fold_models.append(model)
