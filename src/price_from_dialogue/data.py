@@ -38,6 +38,7 @@ class QAFeature:
     start_positions: list[int] | None = None
     end_positions: list[int] | None = None
     has_price: float | None = None
+    sample_weight: float = 1.0
 
 
 def load_csv(path: Path | str, is_test: bool = False) -> pd.DataFrame:
@@ -247,6 +248,7 @@ def build_qa_features(
     is_train: bool = True,
     mask_seller_logits: bool = True,
     pair_vertical: bool = False,
+    vertical_weights: dict[str, float] | None = None,
 ) -> tuple[list[QAFeature], dict[str, int]]:
     texts = [d.text for d in dialogues]
     if pair_vertical:
@@ -375,6 +377,7 @@ def build_qa_features(
                 has_price = 0.0
                 stats["negative_windows"] += 1
 
+        weight = float(vertical_weights.get(dlg.vertical, 1.0)) if vertical_weights else 1.0
         features.append(
             QAFeature(
                 sample_idx=sample_idx,
@@ -387,6 +390,7 @@ def build_qa_features(
                 start_positions=start_positions,
                 end_positions=end_positions,
                 has_price=has_price,
+                sample_weight=weight,
             )
         )
         stats["num_windows"] += 1
@@ -426,6 +430,7 @@ class QADataCollator:
         start_targets = torch.zeros((bsz, max_len), dtype=torch.bool) if has_labels else None
         end_targets = torch.zeros((bsz, max_len), dtype=torch.bool) if has_labels else None
         has_price = torch.zeros(bsz, dtype=torch.float32) if has_labels else None
+        sample_weights = torch.ones(bsz, dtype=torch.float32) if has_labels else None
 
         for i, feat in enumerate(batch):
             seq_len = len(feat.input_ids)
@@ -437,6 +442,7 @@ class QADataCollator:
                 and start_targets is not None
                 and end_targets is not None
                 and has_price is not None
+                and sample_weights is not None
             ):
                 assert feat.start_positions is not None and feat.end_positions is not None
                 for pos in feat.start_positions:
@@ -444,6 +450,7 @@ class QADataCollator:
                 for pos in feat.end_positions:
                     end_targets[i, pos] = True
                 has_price[i] = float(feat.has_price or 0.0)
+                sample_weights[i] = float(feat.sample_weight)
 
         out: dict[str, Any] = {
             "input_ids": input_ids,
@@ -454,6 +461,7 @@ class QADataCollator:
             out["start_targets"] = start_targets
             out["end_targets"] = end_targets
             out["has_price"] = has_price
+            out["sample_weight"] = sample_weights
         return out
 
 

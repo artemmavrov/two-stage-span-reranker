@@ -59,6 +59,7 @@ class TrainConfig:
     include_vertical: bool = True
     pair_vertical: bool = False
     mask_seller_logits: bool = True
+    vertical_weights: dict[str, float] = field(default_factory=dict)
 
     epochs: int = 5
     evals_per_epoch: int = 1
@@ -93,6 +94,10 @@ class TrainConfig:
         model_data = data.pop("model")
         for k, v in model_data.items():
             data[f"model_{k}"] = v
+        vw = data.pop("vertical_weights", {})
+        if vw:
+            for k, v in vw.items():
+                data[f"weight_{k}"] = v
         return data
 
 
@@ -254,6 +259,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         is_train=True,
         mask_seller_logits=cfg.mask_seller_logits,
         pair_vertical=use_pair_vertical,
+        vertical_weights=cfg.vertical_weights or None,
     )
     val_features, val_feat_stats = build_qa_features(
         val_dialogues,

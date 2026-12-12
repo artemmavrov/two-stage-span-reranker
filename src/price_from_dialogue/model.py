@@ -29,6 +29,7 @@ def _multi_target_nll(
     target_mask: torch.Tensor,
     valid_span_mask: torch.Tensor,
     label_smoothing: float = 0.0,
+    sample_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     log_probs = F.log_softmax(logits, dim=-1)
     masked = log_probs.masked_fill(~target_mask, float("-inf"))
@@ -38,6 +39,9 @@ def _multi_target_nll(
         denom = valid_span_mask.sum(dim=-1).clamp(min=1).to(log_probs.dtype)
         smooth_loss = -valid_lp.sum(dim=-1) / denom
         nll = (1.0 - label_smoothing) * nll + label_smoothing * smooth_loss
+    if sample_weight is not None:
+        w = sample_weight.float()
+        return (nll * w).sum() / w.sum().clamp(min=1e-6)
     return nll.mean()
 
 
@@ -87,6 +91,7 @@ class ExtractivePriceModel(nn.Module):
         start_targets: torch.Tensor | None = None,
         end_targets: torch.Tensor | None = None,
         has_price: torch.Tensor | None = None,
+        sample_weight: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
         hidden = outputs.last_hidden_state
@@ -115,10 +120,18 @@ class ExtractivePriceModel(nn.Module):
         if start_targets is not None and end_targets is not None:
             eps = float(self.cfg.label_smoothing)
             start_loss = _multi_target_nll(
-                start_logits, start_targets, valid_span_mask, label_smoothing=eps
+                start_logits,
+                start_targets,
+                valid_span_mask,
+                label_smoothing=eps,
+                sample_weight=sample_weight,
             )
             end_loss = _multi_target_nll(
-                end_logits, end_targets, valid_span_mask, label_smoothing=eps
+                end_logits,
+                end_targets,
+                valid_span_mask,
+                label_smoothing=eps,
+                sample_weight=sample_weight,
             )
             span_loss = 0.5 * (start_loss + end_loss)
             loss = span_loss
@@ -128,7 +141,14 @@ class ExtractivePriceModel(nn.Module):
                 cls_targets = has_price.float()
                 if eps > 0.0:
                     cls_targets = cls_targets * (1.0 - eps) + 0.5 * eps
-                cls_loss = F.binary_cross_entropy_with_logits(cls_logits, cls_targets)
+                cls_per_sample = F.binary_cross_entropy_with_logits(
+                    cls_logits, cls_targets, reduction="none"
+                )
+                if sample_weight is not None:
+                    w = sample_weight.float()
+                    cls_loss = (cls_per_sample * w).sum() / w.sum().clamp(min=1e-6)
+                else:
+                    cls_loss = cls_per_sample.mean()
                 loss = loss + self.cfg.aux_cls_weight * cls_loss
                 result["cls_loss"] = cls_loss
 
