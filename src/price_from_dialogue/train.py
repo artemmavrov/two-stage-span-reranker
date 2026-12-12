@@ -19,6 +19,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import Adafactor, AutoTokenizer, get_cosine_schedule_with_warmup
 
+from price_from_dialogue.candidates import save_candidate_pools
 from price_from_dialogue.data import (
     FormattedDialogue,
     LengthGroupedBatchSampler,
@@ -31,8 +32,9 @@ from price_from_dialogue.data import (
     load_csv,
 )
 from price_from_dialogue.decoding import (
+    DialogueCandidatePool,
     SpanCandidate,
-    aggregate_dialogue_candidates,
+    aggregate_dialogue_topk,
     apply_threshold,
     tune_global_threshold,
 )
@@ -80,6 +82,7 @@ class TrainConfig:
 
     max_answer_tokens: int = 16
     n_best: int = 20
+    top_k_candidates: int = 5
     enforce_same_message: bool = True
     cls_score_weight: float = 0.0
     generate_test_predictions: bool = True
@@ -148,7 +151,7 @@ def build_optimizer(
 
 
 @torch.no_grad()
-def predict_candidates(
+def predict_topk_candidates(
     model: ExtractivePriceModel,
     dialogues: list[FormattedDialogue],
     features: list[QAFeature],
@@ -156,11 +159,12 @@ def predict_candidates(
     device: torch.device,
     batch_size: int = 32,
     use_fp16: bool = True,
+    top_k: int = 5,
     max_answer_tokens: int = 16,
     n_best: int = 20,
     enforce_same_message: bool = True,
     num_workers: int = 2,
-) -> tuple[list[SpanCandidate], float | None]:
+) -> tuple[list[DialogueCandidatePool], float | None]:
     model.eval()
     # Sort windows by length for fast inference, then restore original order.
     order = sorted(range(len(features)), key=lambda i: len(features[i].input_ids), reverse=True)
@@ -208,18 +212,50 @@ def predict_candidates(
     end_list = [arr for arr in all_end if arr is not None]
     cls_list = [float(x) for x in all_cls if x is not None] if has_cls else None
 
-    candidates = aggregate_dialogue_candidates(
+    pools = aggregate_dialogue_topk(
         dialogues=dialogues,
         features=features,
         all_start_logits=start_list,
         all_end_logits=end_list,
         all_cls_logits=cls_list,
+        top_k=top_k,
         max_answer_tokens=max_answer_tokens,
         n_best=n_best,
         enforce_same_message=enforce_same_message,
     )
     mean_loss = float(np.mean(losses)) if losses else None
-    return candidates, mean_loss
+    return pools, mean_loss
+
+
+@torch.no_grad()
+def predict_candidates(
+    model: ExtractivePriceModel,
+    dialogues: list[FormattedDialogue],
+    features: list[QAFeature],
+    collator: QADataCollator,
+    device: torch.device,
+    batch_size: int = 32,
+    use_fp16: bool = True,
+    max_answer_tokens: int = 16,
+    n_best: int = 20,
+    enforce_same_message: bool = True,
+    num_workers: int = 2,
+) -> tuple[list[SpanCandidate], float | None]:
+    pools, mean_loss = predict_topk_candidates(
+        model=model,
+        dialogues=dialogues,
+        features=features,
+        collator=collator,
+        device=device,
+        batch_size=batch_size,
+        use_fp16=use_fp16,
+        top_k=1,
+        max_answer_tokens=max_answer_tokens,
+        n_best=n_best,
+        enforce_same_message=enforce_same_message,
+        num_workers=num_workers,
+    )
+    return [p.top1 for p in pools], mean_loss
 
 
 def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dict[str, float]:
@@ -480,7 +516,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         # Final evaluation from best checkpoint.
         best_model = ExtractivePriceModel.load_checkpoint(best_model_dir, map_location=device)
         best_model.to(device)
-        val_candidates, _ = predict_candidates(
+        val_pools, _ = predict_topk_candidates(
             model=best_model,
             dialogues=val_dialogues,
             features=val_features,
@@ -488,11 +524,17 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             device=device,
             batch_size=cfg.eval_batch_size,
             use_fp16=cfg.fp16,
+            top_k=cfg.top_k_candidates,
             max_answer_tokens=cfg.max_answer_tokens,
             n_best=cfg.n_best,
             enforce_same_message=cfg.enforce_same_message,
             num_workers=cfg.num_workers,
         )
+        val_cand_path = save_candidate_pools(
+            val_pools, output_dir / f"val_candidates_top{cfg.top_k_candidates}.jsonl"
+        )
+        mlflow.log_artifact(str(val_cand_path))
+        val_candidates = [p.top1 for p in val_pools]
 
         final_preds = apply_threshold(
             val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
@@ -572,7 +614,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 mask_seller_logits=cfg.mask_seller_logits,
                 pair_vertical=use_pair_vertical,
             )
-            test_candidates, _ = predict_candidates(
+            test_pools, _ = predict_topk_candidates(
                 model=best_model,
                 dialogues=test_dialogues,
                 features=test_features,
@@ -580,11 +622,17 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 device=device,
                 batch_size=cfg.eval_batch_size,
                 use_fp16=cfg.fp16,
+                top_k=cfg.top_k_candidates,
                 max_answer_tokens=cfg.max_answer_tokens,
                 n_best=cfg.n_best,
                 enforce_same_message=cfg.enforce_same_message,
                 num_workers=cfg.num_workers,
             )
+            test_cand_path = save_candidate_pools(
+                test_pools, output_dir / f"test_candidates_top{cfg.top_k_candidates}.jsonl"
+            )
+            mlflow.log_artifact(str(test_cand_path))
+            test_candidates = [p.top1 for p in test_pools]
             test_preds = apply_threshold(
                 test_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
             )

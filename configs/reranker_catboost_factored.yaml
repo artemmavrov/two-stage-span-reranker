@@ -1,0 +1,27 @@
+run_name: reranker_catboost_factored_5models
+experiment_name: price_from_dialogue
+mode: factored
+softmax_temperature: 3.0
+model_weights:
+  ablation2_rumodernbert_services_weight: 0.30
+  ablation1_rumodernbert_reg_longctx: 0.15
+  exp_ruroberta_large: 0.25
+  exp_eurobert_610m: 0.20
+  exp_mdeberta_v3_base: 0.10
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.5
+  Services: 2.5
+iterations: 800
+learning_rate: 0.03
+depth: 4
+l2_leaf_reg: 12.0
+random_strength: 1.5
+subsample: 0.8
+rsm: 0.8
+early_stopping_rounds: 80
+n_folds: 5
+seed: 42
+tune_none_bias: false
+max_candidates_per_dialogue: 12

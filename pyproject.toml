@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "accelerate>=1.0.0",
+    "catboost>=1.2.10",
     "matplotlib>=3.9.0",
     "mlflow>=3.18.1",
     "numpy>=2.5.5",
