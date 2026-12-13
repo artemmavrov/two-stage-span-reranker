@@ -41,7 +41,7 @@ from price_from_dialogue.decoding import (
 from price_from_dialogue.metrics import VERTICALS, compute_metrics, validate_submission
 from price_from_dialogue.model import ExtractivePriceModel, ModelConfig
 from price_from_dialogue.plots import save_learning_curves
-from price_from_dialogue.tracking import start_run
+from price_from_dialogue.tracking import log_dataset_version, start_run
 
 
 @dataclass
@@ -52,6 +52,9 @@ class TrainConfig:
     val_path: str = "../data/val.csv"
     test_path: str = "../data/test.csv"
     output_dir: str = "outputs/baseline_rumodernbert_base"
+    dataset_name: str = ""
+    dataset_version: str = ""
+    shuffle_train: bool = False
 
     model: ModelConfig = field(default_factory=ModelConfig)
 
@@ -279,6 +282,8 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
 
     train_df_raw = load_csv(cfg.train_path, is_test=False)
     train_df, dedup_stats = deduplicate_train(train_df_raw)
+    if cfg.shuffle_train:
+        train_df = train_df.sample(frac=1.0, random_state=cfg.seed).reset_index(drop=True)
     val_df = load_csv(cfg.val_path, is_test=False)
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.model_name)
@@ -375,6 +380,25 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         mlflow.log_artifact(str(cfg_dump_path))
         if config_path is not None:
             mlflow.log_artifact(str(config_path))
+
+        train_ds_name = cfg.dataset_name or Path(cfg.train_path).stem
+        log_dataset_version(
+            df=train_df,
+            name=train_ds_name,
+            context="training",
+            source=cfg.train_path,
+            version=cfg.dataset_version or None,
+            target_col="target",
+            artifact_dir=output_dir,
+        )
+        log_dataset_version(
+            df=val_df,
+            name=Path(cfg.val_path).stem,
+            context="validation",
+            source=cfg.val_path,
+            target_col="target",
+            artifact_dir=output_dir,
+        )
 
         t0 = time.perf_counter()
         global_opt_step = 0
