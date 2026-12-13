@@ -56,6 +56,7 @@ class TrainConfig:
     dataset_version: str = ""
     shuffle_train: bool = False
     filter_vertical: str | None = None
+    init_from_checkpoint: str | None = None
 
     model: ModelConfig = field(default_factory=ModelConfig)
 
@@ -297,7 +298,8 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     if cfg.shuffle_train:
         train_df = train_df.sample(frac=1.0, random_state=cfg.seed).reset_index(drop=True)
 
-    tokenizer = AutoTokenizer.from_pretrained(cfg.model.model_name)
+    tokenizer_src = cfg.init_from_checkpoint or cfg.model.model_name
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_src)
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     collator = QADataCollator(pad_token_id=pad_token_id, pad_to_multiple_of=8)
 
@@ -349,7 +351,20 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         pin_memory=(device.type == "cuda"),
     )
 
-    model = ExtractivePriceModel(cfg.model, pretrained=True).to(device)
+    if cfg.init_from_checkpoint is not None:
+        model = ExtractivePriceModel.load_checkpoint(
+            cfg.init_from_checkpoint, map_location=device
+        )
+        model.cfg.dropout = cfg.model.dropout
+        model.cfg.label_smoothing = cfg.model.label_smoothing
+        model.cfg.aux_cls_weight = cfg.model.aux_cls_weight
+        for drop in model.dropouts:
+            drop.p = cfg.model.dropout
+        if cfg.model.gradient_checkpointing:
+            model.encoder.gradient_checkpointing_enable()
+        model.to(device)
+    else:
+        model = ExtractivePriceModel(cfg.model, pretrained=True).to(device)
     optimizer = build_optimizer(model, cfg)
     steps_per_epoch = (len(train_loader) + cfg.grad_accum_steps - 1) // cfg.grad_accum_steps
     total_steps = steps_per_epoch * cfg.epochs
@@ -380,6 +395,8 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     tags: dict[str, str] = {"model_name": cfg.model.model_name, "task": "extractive_qa"}
     if cfg.filter_vertical is not None:
         tags["filter_vertical"] = cfg.filter_vertical
+    if cfg.init_from_checkpoint is not None:
+        tags["init_from_checkpoint"] = cfg.init_from_checkpoint
 
     with start_run(
         run_name=cfg.run_name,
@@ -429,6 +446,46 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         eval_step_points = sorted(
             {max(1, round(n_loader * k / evals_per_ep)) for k in range(1, evals_per_ep + 1)}
         )
+
+        if cfg.init_from_checkpoint is not None:
+            init_cands, _ = predict_candidates(
+                model=model,
+                dialogues=val_dialogues,
+                features=val_features,
+                collator=collator,
+                device=device,
+                batch_size=cfg.eval_batch_size,
+                use_fp16=cfg.fp16,
+                max_answer_tokens=cfg.max_answer_tokens,
+                n_best=cfg.n_best,
+                enforce_same_message=cfg.enforce_same_message,
+                num_workers=cfg.num_workers,
+            )
+            init_preds = apply_threshold(
+                init_cands, threshold=0.0, cls_weight=cfg.cls_score_weight
+            )
+            init_metrics_raw, _ = compute_metrics(val_verticals, val_targets, init_preds)
+            init_metrics = {f"f1_{v}": init_metrics_raw[f"f1_{v}"] for v in active_verticals}
+            init_metrics["macro_f1"] = sum(
+                init_metrics[f"f1_{v}"] for v in active_verticals
+            ) / len(active_verticals)
+            mlflow.log_metrics(
+                {
+                    "init_val_macro_f1": init_metrics["macro_f1"],
+                    **{f"init_val_{k}": v for k, v in init_metrics.items() if k != "macro_f1"},
+                },
+                step=0,
+            )
+            logger.info(
+                "Epoch 0.00/%d (init checkpoint) | val_macro_f1=%.4f | %s",
+                cfg.epochs,
+                init_metrics["macro_f1"],
+                " ".join(f"{v}={init_metrics[f'f1_{v}']:.4f}" for v in active_verticals),
+            )
+            best_macro_f1 = init_metrics["macro_f1"]
+            best_epoch = 0.0
+            model.save_checkpoint(best_model_dir)
+            tokenizer.save_pretrained(best_model_dir)
 
         for epoch in range(1, cfg.epochs + 1):
             model.train()
