@@ -646,7 +646,7 @@ def run_oof_training(
             sub_df = pd.DataFrame(
                 {"chat_id": test_df["chat_id"].astype(str), "target_price": test_preds}
             )
-            validate_submission(sub_df, list(test_df["chat_id"].astype(str)))
+            validate_submission(sub_df, test_df)
             sub_df.to_csv(output_dir / "answer.csv", index=False, encoding="utf-8")
 
         (output_dir / "oof_summary.json").write_text(
