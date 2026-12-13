@@ -55,6 +55,7 @@ class TrainConfig:
     dataset_name: str = ""
     dataset_version: str = ""
     shuffle_train: bool = False
+    filter_vertical: str | None = None
 
     model: ModelConfig = field(default_factory=ModelConfig)
 
@@ -282,9 +283,19 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
 
     train_df_raw = load_csv(cfg.train_path, is_test=False)
     train_df, dedup_stats = deduplicate_train(train_df_raw)
+    val_df = load_csv(cfg.val_path, is_test=False)
+
+    if cfg.filter_vertical is not None:
+        if cfg.filter_vertical not in VERTICALS:
+            raise ValueError(f"Unknown filter_vertical: {cfg.filter_vertical!r}")
+        train_df = train_df[train_df["vertical"] == cfg.filter_vertical].reset_index(drop=True)
+        val_df = val_df[val_df["vertical"] == cfg.filter_vertical].reset_index(drop=True)
+        active_verticals: tuple[str, ...] = (cfg.filter_vertical,)
+    else:
+        active_verticals = VERTICALS
+
     if cfg.shuffle_train:
         train_df = train_df.sample(frac=1.0, random_state=cfg.seed).reset_index(drop=True)
-    val_df = load_csv(cfg.val_path, is_test=False)
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.model_name)
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
@@ -366,11 +377,15 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     best_epoch = -1.0
     best_model_dir = output_dir / "best_model"
 
+    tags: dict[str, str] = {"model_name": cfg.model.model_name, "task": "extractive_qa"}
+    if cfg.filter_vertical is not None:
+        tags["filter_vertical"] = cfg.filter_vertical
+
     with start_run(
         run_name=cfg.run_name,
         experiment_name=cfg.experiment_name,
         params=params,
-        tags={"model_name": cfg.model.model_name, "task": "extractive_qa"},
+        tags=tags,
     ):
         cfg_dump_path = output_dir / "resolved_config.yaml"
         cfg_dump_path.write_text(
@@ -393,7 +408,11 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         )
         log_dataset_version(
             df=val_df,
-            name=Path(cfg.val_path).stem,
+            name=(
+                f"{Path(cfg.val_path).stem}_{cfg.filter_vertical.lower()}"
+                if cfg.filter_vertical
+                else Path(cfg.val_path).stem
+            ),
             context="validation",
             source=cfg.val_path,
             target_col="target",
@@ -491,7 +510,11 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                     val_preds = apply_threshold(
                         val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
                     )
-                    val_metrics, _ = compute_metrics(val_verticals, val_targets, val_preds)
+                    val_metrics_raw, _ = compute_metrics(val_verticals, val_targets, val_preds)
+                    val_metrics = {f"f1_{v}": val_metrics_raw[f"f1_{v}"] for v in active_verticals}
+                    val_metrics["macro_f1"] = sum(
+                        val_metrics[f"f1_{v}"] for v in active_verticals
+                    ) / len(active_verticals)
 
                     epoch_log: dict[str, float] = {
                         "epoch_frac": epoch_frac,
@@ -522,7 +545,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                         cfg.epochs,
                         seg_loss,
                         val_metrics["macro_f1"],
-                        " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
+                        " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in active_verticals),
                     )
 
                     if val_metrics["macro_f1"] > best_macro_f1:
@@ -563,7 +586,14 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         final_preds = apply_threshold(
             val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
         )
-        final_metrics, final_stats = compute_metrics(val_verticals, val_targets, final_preds)
+        final_metrics_raw, final_stats_raw = compute_metrics(
+            val_verticals, val_targets, final_preds
+        )
+        final_metrics = {f"f1_{v}": final_metrics_raw[f"f1_{v}"] for v in active_verticals}
+        final_metrics["macro_f1"] = sum(
+            final_metrics[f"f1_{v}"] for v in active_verticals
+        ) / len(active_verticals)
+        final_stats = {v: final_stats_raw[v] for v in active_verticals}
         mlflow.log_metrics(final_metrics)
 
         for v, st in final_stats.items():
@@ -577,9 +607,13 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 }
             )
 
-        tuned_thr, tuned_metrics = tune_global_threshold(
+        tuned_thr, tuned_metrics_raw = tune_global_threshold(
             val_candidates, val_verticals, val_targets, cls_weight=cfg.cls_score_weight
         )
+        tuned_metrics = {f"f1_{v}": tuned_metrics_raw[f"f1_{v}"] for v in active_verticals}
+        tuned_metrics["macro_f1"] = sum(
+            tuned_metrics[f"f1_{v}"] for v in active_verticals
+        ) / len(active_verticals)
         mlflow.log_metrics(
             {
                 "tuned_threshold": tuned_thr,
@@ -624,6 +658,10 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
 
         if cfg.generate_test_predictions and Path(cfg.test_path).exists():
             test_df = load_csv(cfg.test_path, is_test=True)
+            if cfg.filter_vertical is not None:
+                test_df = test_df[test_df["vertical"] == cfg.filter_vertical].reset_index(
+                    drop=True
+                )
             test_dialogues = format_dataframe(
                 test_df,
                 collapse_media_spam=cfg.collapse_media_spam,
@@ -674,16 +712,17 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             test_pred_df.to_csv(test_pred_path, index=False, encoding="utf-8")
             mlflow.log_artifact(str(test_pred_path))
 
-            sub_df = pd.DataFrame(
-                {
-                    "chat_id": test_df["chat_id"].astype(str),
-                    "target_price": test_preds,
-                }
-            )
-            validate_submission(sub_df, test_df)
-            answer_path = output_dir / "answer.csv"
-            sub_df.to_csv(answer_path, index=False, encoding="utf-8")
-            mlflow.log_artifact(str(answer_path))
+            if cfg.filter_vertical is None:
+                sub_df = pd.DataFrame(
+                    {
+                        "chat_id": test_df["chat_id"].astype(str),
+                        "target_price": test_preds,
+                    }
+                )
+                validate_submission(sub_df, test_df)
+                answer_path = output_dir / "answer.csv"
+                sub_df.to_csv(answer_path, index=False, encoding="utf-8")
+                mlflow.log_artifact(str(answer_path))
 
             pos_rate = float((sub_df["target_price"] != "NONE").mean())
             mlflow.log_metric("test_positive_rate", pos_rate)
