@@ -1,0 +1,47 @@
+run_name: cross_encoder_rumodernbert_oof
+experiment_name: price_from_dialogue
+train_path: ../data/train.csv
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+train_pools_path: outputs/oof_ablation2_rumodernbert_services_weight/oof_candidates_top5.jsonl
+val_pools_path: outputs/oof_ablation2_rumodernbert_services_weight/val_candidates_top5.jsonl
+test_pools_path: outputs/oof_ablation2_rumodernbert_services_weight/test_candidates_top5.jsonl
+output_dir: outputs/cross_encoder_rumodernbert_oof
+dataset_name: train_v1_real_oof_candidates
+dataset_version: v1_real_oof
+
+model:
+  model_name: deepvk/RuModernBERT-base
+  head_hidden_dim: 256
+  dropout: 0.15
+  num_msd_samples: 5
+  label_smoothing: 0.02
+  attn_implementation: sdpa
+  gradient_checkpointing: false
+
+max_length: 1024
+collapse_media_spam: true
+filter_min_margin: -6.0
+filter_require_price_like: true
+max_candidates_per_dialogue: 5
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.0
+  Services: 2.0
+
+epochs: 3
+evals_per_epoch: 2
+batch_size: 4
+eval_batch_size: 16
+grad_accum_steps: 8
+learning_rate: 2.0e-5
+head_lr_mult: 3.0
+weight_decay: 0.02
+warmup_ratio: 0.1
+max_grad_norm: 1.0
+fp16: true
+seed: 42
+num_workers: 0
+log_every_steps: 50
+generate_test_predictions: true

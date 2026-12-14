@@ -22,6 +22,7 @@ class ModelConfig:
     aux_cls_weight: float = 0.5
     attn_implementation: str = "sdpa"
     gradient_checkpointing: bool = False
+    qa_head_hidden_dim: int = 0
 
 
 def _multi_target_nll(
@@ -83,7 +84,15 @@ class ExtractivePriceModel(nn.Module):
         hidden_size = int(hf_config.hidden_size)
         n_drop = max(int(cfg.num_msd_samples), 1)
         self.dropouts = nn.ModuleList([nn.Dropout(cfg.dropout) for _ in range(n_drop)])
-        self.qa_outputs = nn.Linear(hidden_size, 2)
+        if cfg.qa_head_hidden_dim > 0:
+            self.qa_proj: nn.Module | None = nn.Sequential(
+                nn.Linear(hidden_size, cfg.qa_head_hidden_dim),
+                nn.GELU(),
+            )
+            self.qa_outputs = nn.Linear(cfg.qa_head_hidden_dim, 2)
+        else:
+            self.qa_proj = None
+            self.qa_outputs = nn.Linear(hidden_size, 2)
         self.cls_head = nn.Linear(hidden_size, 1) if cfg.aux_cls_weight > 0.0 else None
 
     def forward(
@@ -99,7 +108,8 @@ class ExtractivePriceModel(nn.Module):
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
         hidden = outputs.last_hidden_state
 
-        qa_logits = sum(self.qa_outputs(drop(hidden)) for drop in self.dropouts) / len(
+        qa_input = self.qa_proj(hidden) if self.qa_proj is not None else hidden
+        qa_logits = sum(self.qa_outputs(drop(qa_input)) for drop in self.dropouts) / len(
             self.dropouts
         )
         qa_logits = qa_logits.float()
