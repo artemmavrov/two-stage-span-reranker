@@ -242,6 +242,7 @@ def run_oof_training(
             mask_seller_logits=cfg.mask_seller_logits,
             pair_vertical=use_pair_vertical,
             vertical_weights=cfg.vertical_weights or None,
+            synthetic_weight=cfg.synthetic_weight,
         )
         va_feats, _ = build_qa_features(
             va_dlgs,

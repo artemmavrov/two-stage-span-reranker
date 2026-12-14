@@ -249,7 +249,10 @@ def build_qa_features(
     mask_seller_logits: bool = True,
     pair_vertical: bool = False,
     vertical_weights: dict[str, float] | None = None,
+    synthetic_weight: float = 1.0,
 ) -> tuple[list[QAFeature], dict[str, int]]:
+    if not 0.0 < synthetic_weight <= 1.0:
+        raise ValueError("synthetic_weight must be in (0, 1]")
     texts = [d.text for d in dialogues]
     if pair_vertical:
         questions = [f"Категория: {d.vertical}" for d in dialogues]
@@ -378,6 +381,8 @@ def build_qa_features(
                 stats["negative_windows"] += 1
 
         weight = float(vertical_weights.get(dlg.vertical, 1.0)) if vertical_weights else 1.0
+        if is_train and dlg.chat_id.startswith("syn_"):
+            weight *= synthetic_weight
         features.append(
             QAFeature(
                 sample_idx=sample_idx,

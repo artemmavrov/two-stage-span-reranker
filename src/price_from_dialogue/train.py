@@ -67,6 +67,7 @@ class TrainConfig:
     pair_vertical: bool = False
     mask_seller_logits: bool = True
     vertical_weights: dict[str, float] = field(default_factory=dict)
+    synthetic_weight: float = 1.0
 
     epochs: int = 5
     evals_per_epoch: int = 1
@@ -326,6 +327,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         mask_seller_logits=cfg.mask_seller_logits,
         pair_vertical=use_pair_vertical,
         vertical_weights=cfg.vertical_weights or None,
+        synthetic_weight=cfg.synthetic_weight,
     )
     val_features, val_feat_stats = build_qa_features(
         val_dialogues,
