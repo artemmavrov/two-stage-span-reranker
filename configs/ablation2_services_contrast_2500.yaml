@@ -1,0 +1,51 @@
+run_name: ablation2_services_contrast_2500
+experiment_name: price_from_dialogue
+train_path: ../data/train_v3_services_contrast_2500.csv
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+output_dir: outputs/ablation2_services_contrast_2500
+dataset_name: train_v3_services_contrast_2500
+dataset_version: v3_services_contrast_2500
+shuffle_train: true
+
+model:
+  model_name: deepvk/RuModernBERT-base
+  dropout: 0.15
+  num_msd_samples: 5
+  label_smoothing: 0.05
+  aux_cls_weight: 0.5
+  attn_implementation: sdpa
+  gradient_checkpointing: false
+
+max_length: 1536
+stride: 256
+collapse_media_spam: true
+include_vertical: true
+pair_vertical: true
+mask_seller_logits: true
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.0
+  Services: 2.0
+
+epochs: 5
+evals_per_epoch: 2
+batch_size: 4
+eval_batch_size: 8
+grad_accum_steps: 8
+learning_rate: 2.0e-5
+head_lr_mult: 3.0
+weight_decay: 0.02
+warmup_ratio: 0.1
+max_grad_norm: 1.0
+fp16: true
+seed: 42
+num_workers: 0
+log_every_steps: 50
+
+max_answer_tokens: 16
+n_best: 20
+enforce_same_message: true
+cls_score_weight: 0.0
+generate_test_predictions: true
