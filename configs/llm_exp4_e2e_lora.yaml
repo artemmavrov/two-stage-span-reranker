@@ -1,0 +1,43 @@
+run_name: llm_exp4_qwen35_4b_e2e_lora
+experiment_name: price_from_dialogue
+mode: train
+train_path: ../data/train.csv
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+output_dir: outputs/llm_exp4_qwen35_4b_e2e_lora
+few_shot: false
+filter_lexical_train: false
+filter_lexical_eval: false
+max_dialogue_chars: 3200
+max_seq_len: 1536
+max_new_tokens: 24
+snap_to_buyer: true
+fallback_non_buyer_to_none: false
+epochs: 2.0
+eval_every_epochs: 0.5
+batch_size: 8
+grad_accum_steps: 2
+eval_batch_size: 16
+learning_rate: 1.5e-4
+weight_decay: 0.01
+warmup_ratio: 0.05
+max_grad_norm: 1.0
+use_8bit_adam: true
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.0
+  Services: 2.0
+seed: 42
+model:
+  model_name: Qwen/Qwen3.5-4B
+  load_in_4bit: false
+  dtype: bfloat16
+  attn_implementation: sdpa
+  drop_vision_tower: true
+  gradient_checkpointing: true
+  enable_thinking: false
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  use_rslora: false

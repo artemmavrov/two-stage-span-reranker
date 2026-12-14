@@ -1,0 +1,22 @@
+run_name: llm_exp3a_qwen35_4b_e2e_zeroshot
+experiment_name: price_from_dialogue
+mode: zero_shot
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+output_dir: outputs/llm_exp3a_qwen35_4b_e2e_zeroshot
+few_shot: false
+filter_lexical_eval: false
+max_dialogue_chars: 4800
+max_seq_len: 2048
+max_new_tokens: 24
+eval_batch_size: 16
+snap_to_buyer: true
+fallback_non_buyer_to_none: false
+seed: 42
+model:
+  model_name: Qwen/Qwen3.5-4B
+  load_in_4bit: false
+  dtype: bfloat16
+  attn_implementation: sdpa
+  drop_vision_tower: true
+  enable_thinking: false

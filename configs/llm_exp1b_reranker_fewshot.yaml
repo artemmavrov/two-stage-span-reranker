@@ -1,0 +1,26 @@
+run_name: llm_exp1b_qwen35_4b_reranker_fewshot
+experiment_name: price_from_dialogue
+mode: few_shot
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+val_pools_path: outputs/ablation2_rumodernbert_services_weight/val_candidates_top5.jsonl
+test_pools_path: outputs/ablation2_rumodernbert_services_weight/test_candidates_top5.jsonl
+extra_val_union_csv: outputs/cross_encoder_rumodernbert_oof/eval_5models_union_val/candidate_scores.csv
+extra_test_union_csv: outputs/cross_encoder_rumodernbert_oof/eval_5models_union_test/candidate_scores.csv
+output_dir: outputs/llm_exp1b_qwen35_4b_reranker_fewshot
+few_shot: true
+route_only: true
+max_candidates: 5
+union_max_candidates: 6
+max_dialogue_chars: 4800
+max_seq_len: 2560
+eval_batch_size: 12
+tta_reverse: false
+seed: 42
+model:
+  model_name: Qwen/Qwen3.5-4B
+  load_in_4bit: false
+  dtype: bfloat16
+  attn_implementation: sdpa
+  drop_vision_tower: true
+  enable_thinking: false
