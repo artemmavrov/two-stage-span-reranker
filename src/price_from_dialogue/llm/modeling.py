@@ -268,6 +268,7 @@ def load_model_for_training(
         )
         model = get_peft_model(model, lora_cfg)
 
+    model.train()
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     info = {

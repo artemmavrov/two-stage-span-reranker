@@ -43,8 +43,8 @@ save_trainer_state: true
 
 epochs: 5.0
 eval_every_epochs: 0.5
-batch_size: 4
-grad_accum_steps: 4
+batch_size: 8
+grad_accum_steps: 2
 eval_batch_size: 16
 learning_rate: 8.0e-5
 weight_decay: 0.02
