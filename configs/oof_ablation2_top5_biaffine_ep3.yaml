@@ -1,0 +1,63 @@
+run_name: oof_ablation2_top5_biaffine
+experiment_name: price_from_dialogue
+train_path: ../data/train.csv
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+output_dir: outputs/oof_ablation2_top5_biaffine
+
+model:
+  model_name: deepvk/RuModernBERT-base
+  dropout: 0.15
+  num_msd_samples: 5
+  label_smoothing: 0.03
+  aux_cls_weight: 0.5
+  attn_implementation: sdpa
+  gradient_checkpointing: false
+  biaffine_dim: 128
+  max_span_len: 12
+  joint_span_weight: 1.0
+  boundary_loss_weight: 0.3
+  topk_rank_weight: 0.5
+  topk_rank_k: 5
+  topk_rank_margin: 1.5
+
+max_length: 1536
+stride: 256
+collapse_media_spam: true
+include_vertical: true
+pair_vertical: true
+mask_seller_logits: true
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.0
+  Services: 2.0
+
+epochs: 3
+evals_per_epoch: 2
+batch_size: 8
+eval_batch_size: 32
+grad_accum_steps: 4
+learning_rate: 2.0e-5
+head_lr_mult: 5.0
+weight_decay: 0.02
+warmup_ratio: 0.1
+max_grad_norm: 1.0
+fp16: false
+bf16: true
+seed: 42
+num_workers: 2
+log_every_steps: 50
+
+max_answer_tokens: 12
+max_answer_chars: 32
+forbid_mid_alpha_word: true
+filter_non_price_like: true
+max_per_cluster: 2
+overlap_penalty: 2.0
+n_best: 24
+top_k_candidates: 5
+enforce_same_message: true
+cls_score_weight: 0.0
+selection_metric: macro_recall_at_5
+generate_test_predictions: true
