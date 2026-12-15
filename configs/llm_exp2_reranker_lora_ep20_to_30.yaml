@@ -1,0 +1,50 @@
+run_name: llm_exp2_qwen35_4b_reranker_lora_ep20_to_30
+experiment_name: price_from_dialogue
+mode: train
+train_path: ../data/train.csv
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+train_pools_path: outputs/oof_ablation2_rumodernbert_services_weight/oof_candidates_top5.jsonl
+val_pools_path: outputs/ablation2_rumodernbert_services_weight/val_candidates_top5.jsonl
+test_pools_path: outputs/ablation2_rumodernbert_services_weight/test_candidates_top5.jsonl
+extra_val_union_csv: outputs/cross_encoder_rumodernbert_oof/eval_5models_union_val/candidate_scores.csv
+extra_test_union_csv: outputs/cross_encoder_rumodernbert_oof/eval_5models_union_test/candidate_scores.csv
+output_dir: outputs/llm_exp2_qwen35_4b_reranker_lora_ep20_to_30
+adapter_path: outputs/llm_exp2_qwen35_4b_reranker_lora_resumed/best_adapter
+few_shot: false
+route_only: true
+max_candidates: 5
+union_max_candidates: 5
+max_dialogue_chars: 3200
+max_seq_len: 1536
+tta_reverse: true
+inject_missed_services: false
+epochs: 1.0
+eval_every_epochs: 0.5
+batch_size: 8
+grad_accum_steps: 2
+eval_batch_size: 16
+learning_rate: 1.5e-5
+weight_decay: 0.01
+warmup_ratio: 0.05
+max_grad_norm: 1.0
+label_smoothing: 0.02
+use_8bit_adam: true
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.0
+  Services: 2.0
+seed: 242
+model:
+  model_name: Qwen/Qwen3.5-4B
+  load_in_4bit: false
+  dtype: bfloat16
+  attn_implementation: sdpa
+  drop_vision_tower: true
+  gradient_checkpointing: true
+  enable_thinking: false
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  use_rslora: false

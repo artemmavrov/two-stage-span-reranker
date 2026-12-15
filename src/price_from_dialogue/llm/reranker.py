@@ -71,7 +71,7 @@ class RerankerConfig:
     model: LLMModelConfig = field(default_factory=LLMModelConfig)
 
     max_candidates: int = 5
-    union_max_candidates: int = 6
+    union_max_candidates: int = 5
     route_only: bool = True
     max_dialogue_chars: int = 4800
     max_seq_len: int = 2048
