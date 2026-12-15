@@ -66,6 +66,7 @@ class RerankerConfig:
         "outputs/cross_encoder_rumodernbert_oof/eval_5models_union_test/candidate_scores.csv"
     )
     output_dir: str = "outputs/llm_qwen35_4b_reranker"
+    eval_prefix: str = "abl2"
     adapter_path: str | None = None
 
     model: LLMModelConfig = field(default_factory=LLMModelConfig)
@@ -75,10 +76,13 @@ class RerankerConfig:
     route_only: bool = True
     max_dialogue_chars: int = 4800
     max_seq_len: int = 2048
+    use_seq_buckets: bool = True
     collapse_media_spam: bool = True
     few_shot: bool = False
     tta_reverse: bool = False
     inject_missed_services: bool = False
+    save_all_eval_adapters: bool = False
+    save_trainer_state: bool = False
 
     epochs: float = 2.0
     eval_every_epochs: float = 0.5
@@ -501,7 +505,10 @@ def predict_reranker_df(
         # Sort by estimated length descending for fast batched prefill.
         order = np.argsort(-np.array(ds.estimate_lengths())).tolist()
         sorted_ds = [ds[i] for i in order]
-        collator = RerankerCollator(pad_token_id=int(tokenizer.pad_token_id))
+        collator = RerankerCollator(
+            pad_token_id=int(tokenizer.pad_token_id),
+            use_buckets=cfg.use_seq_buckets,
+        )
         results: dict[str, tuple[float, dict[str, float]]] = {}
         pbar = tqdm(
             range(0, len(sorted_ds), cfg.eval_batch_size),
@@ -647,13 +654,15 @@ def run_reranker_inference_experiment(cfg: RerankerConfig) -> dict[str, Any]:
             artifact_dir=out_dir,
         )
 
-        val_pred = predict_reranker_df(model, tokenizer, val_df, val_pools, cfg, desc="val_abl2")
-        test_pred = predict_reranker_df(
-            model, tokenizer, test_df, test_pools, cfg, desc="test_abl2"
+        val_pred = predict_reranker_df(
+            model, tokenizer, val_df, val_pools, cfg, desc=f"val_{cfg.eval_prefix}"
         )
-        m_abl2 = _save_eval_artifacts(out_dir, "abl2", val_pred, test_pred, test_df)
-        results["abl2"] = m_abl2
-        mlflow.log_metrics(m_abl2)
+        test_pred = predict_reranker_df(
+            model, tokenizer, test_df, test_pools, cfg, desc=f"test_{cfg.eval_prefix}"
+        )
+        m_primary = _save_eval_artifacts(out_dir, cfg.eval_prefix, val_pred, test_pred, test_df)
+        results[cfg.eval_prefix] = m_primary
+        mlflow.log_metrics(m_primary)
 
         if cfg.extra_val_union_csv and Path(cfg.extra_val_union_csv).exists():
             u_val_pools = load_union_scores_as_pools(
@@ -742,7 +751,10 @@ def train_reranker(cfg: RerankerConfig) -> dict[str, Any]:
         shuffle_candidates=True,
         seed=cfg.seed,
     )
-    collator = RerankerCollator(pad_token_id=int(tokenizer.pad_token_id))
+    collator = RerankerCollator(
+        pad_token_id=int(tokenizer.pad_token_id),
+        use_buckets=cfg.use_seq_buckets,
+    )
     sampler = LengthGroupedBatchSampler(
         train_ds.estimate_lengths(), batch_size=cfg.batch_size, seed=cfg.seed
     )
@@ -914,13 +926,32 @@ def train_reranker(cfg: RerankerConfig) -> dict[str, Any]:
                             metrics["f1_Realty"],
                             metrics["f1_Services"],
                         )
+                        if cfg.save_all_eval_adapters:
+                            ep_tag = f"ep_{epoch_frac:.2f}"
+                            ep_dir = out_dir / "checkpoints" / ep_tag
+                            ep_dir.mkdir(parents=True, exist_ok=True)
+                            model.save_pretrained(ep_dir)
+                            val_pred.to_csv(ep_dir / "val_predictions.csv", index=False)
+                        if cfg.save_trainer_state:
+                            torch.save(
+                                {
+                                    "global_step": global_step,
+                                    "epoch_frac": epoch_frac,
+                                    "optimizer": optimizer.state_dict(),
+                                    "scheduler": scheduler.state_dict(),
+                                    "best_macro": best_macro,
+                                },
+                                out_dir / "trainer_state.pt",
+                            )
                         if metrics["macro_f1"] > best_macro:
                             best_macro = metrics["macro_f1"]
                             best_metrics = dict(metrics)
                             best_adapter_dir.mkdir(parents=True, exist_ok=True)
                             model.save_pretrained(best_adapter_dir)
                             tokenizer.save_pretrained(best_adapter_dir)
-                            val_pred.to_csv(out_dir / "abl2_val_predictions.csv", index=False)
+                            val_pred.to_csv(
+                                out_dir / f"{cfg.eval_prefix}_val_predictions.csv", index=False
+                            )
                         model.train()
 
                     if global_step >= total_steps:
@@ -935,13 +966,15 @@ def train_reranker(cfg: RerankerConfig) -> dict[str, Any]:
             set_peft_model_state_dict(model, load_peft_weights(str(best_adapter_dir)))
 
         val_pred_best = predict_reranker_df(
-            model, tokenizer, val_df, val_pools, cfg, desc="final_val_abl2"
+            model, tokenizer, val_df, val_pools, cfg, desc=f"final_val_{cfg.eval_prefix}"
         )
         test_pred_best = predict_reranker_df(
-            model, tokenizer, test_df, test_pools, cfg, desc="final_test_abl2"
+            model, tokenizer, test_df, test_pools, cfg, desc=f"final_test_{cfg.eval_prefix}"
         )
-        final_abl2 = _save_eval_artifacts(out_dir, "abl2", val_pred_best, test_pred_best, test_df)
-        mlflow.log_metrics(final_abl2)
+        final_primary = _save_eval_artifacts(
+            out_dir, cfg.eval_prefix, val_pred_best, test_pred_best, test_df
+        )
+        mlflow.log_metrics(final_primary)
 
         final_union: dict[str, float] | None = None
         if cfg.extra_val_union_csv and Path(cfg.extra_val_union_csv).exists():
@@ -990,7 +1023,7 @@ def train_reranker(cfg: RerankerConfig) -> dict[str, Any]:
             "model_info": model_info,
             "train_record_stats": rec_stats,
             "best_val_metrics": best_metrics,
-            "final_abl2": final_abl2,
+            f"final_{cfg.eval_prefix}": final_primary,
             "final_union5": final_union,
             "history": history,
             "elapsed_sec": elapsed,

@@ -39,6 +39,7 @@ class QAFeature:
     end_positions: list[int] | None = None
     has_price: float | None = None
     sample_weight: float = 1.0
+    target_spans: list[tuple[int, int]] | None = None
 
 
 def load_csv(path: Path | str, is_test: bool = False) -> pd.DataFrame:
@@ -345,12 +346,14 @@ def build_qa_features(
 
         start_positions: list[int] | None = None
         end_positions: list[int] | None = None
+        target_spans: list[tuple[int, int]] | None = None
         has_price: float | None = None
 
         if is_train:
             spans = target_spans_by_sample.get(sample_idx, [])
             matched_starts: set[int] = set()
             matched_ends: set[int] = set()
+            matched_pairs: set[tuple[int, int]] = set()
 
             for t_start, t_end in spans:
                 tok_start = -1
@@ -368,15 +371,18 @@ def build_qa_features(
                 if tok_start != -1 and tok_end != -1 and tok_start <= tok_end:
                     matched_starts.add(tok_start)
                     matched_ends.add(tok_end)
+                    matched_pairs.add((tok_start, tok_end))
 
             if matched_starts and matched_ends:
                 start_positions = sorted(matched_starts)
                 end_positions = sorted(matched_ends)
+                target_spans = sorted(matched_pairs)
                 has_price = 1.0
                 stats["positive_windows"] += 1
             else:
                 start_positions = [0]
                 end_positions = [0]
+                target_spans = []
                 has_price = 0.0
                 stats["negative_windows"] += 1
 
@@ -396,6 +402,7 @@ def build_qa_features(
                 end_positions=end_positions,
                 has_price=has_price,
                 sample_weight=weight,
+                target_spans=target_spans,
             )
         )
         stats["num_windows"] += 1
@@ -430,30 +437,51 @@ class QADataCollator:
         input_ids = torch.full((bsz, max_len), self.pad_token_id, dtype=torch.long)
         attention_mask = torch.zeros((bsz, max_len), dtype=torch.long)
         valid_span_mask = torch.zeros((bsz, max_len), dtype=torch.bool)
+        token_msg_ids = torch.full((bsz, max_len), -1, dtype=torch.long)
 
         has_labels = batch[0].start_positions is not None
         start_targets = torch.zeros((bsz, max_len), dtype=torch.bool) if has_labels else None
         end_targets = torch.zeros((bsz, max_len), dtype=torch.bool) if has_labels else None
         has_price = torch.zeros(bsz, dtype=torch.float32) if has_labels else None
         sample_weights = torch.ones(bsz, dtype=torch.float32) if has_labels else None
+        max_pairs = (
+            max(1, max(len(f.target_spans or []) for f in batch)) if has_labels else 1
+        )
+        target_span_pairs = (
+            torch.full((bsz, max_pairs, 2), -1, dtype=torch.long) if has_labels else None
+        )
 
         for i, feat in enumerate(batch):
             seq_len = len(feat.input_ids)
             input_ids[i, :seq_len] = torch.tensor(feat.input_ids, dtype=torch.long)
             attention_mask[i, :seq_len] = torch.tensor(feat.attention_mask, dtype=torch.long)
             valid_span_mask[i, :seq_len] = torch.tensor(feat.valid_span_mask, dtype=torch.bool)
+            token_msg_ids[i, :seq_len] = torch.tensor(feat.token_msg_ids, dtype=torch.long)
             if (
                 has_labels
                 and start_targets is not None
                 and end_targets is not None
                 and has_price is not None
                 and sample_weights is not None
+                and target_span_pairs is not None
             ):
                 assert feat.start_positions is not None and feat.end_positions is not None
                 for pos in feat.start_positions:
                     start_targets[i, pos] = True
                 for pos in feat.end_positions:
                     end_targets[i, pos] = True
+                pairs = feat.target_spans
+                if pairs is None and (feat.has_price or 0.0) > 0.5:
+                    pairs = [
+                        (s, e)
+                        for s in feat.start_positions
+                        for e in feat.end_positions
+                        if s <= e
+                    ]
+                if pairs:
+                    for p_idx, (s_pos, e_pos) in enumerate(pairs[:max_pairs]):
+                        target_span_pairs[i, p_idx, 0] = s_pos
+                        target_span_pairs[i, p_idx, 1] = e_pos
                 has_price[i] = float(feat.has_price or 0.0)
                 sample_weights[i] = float(feat.sample_weight)
 
@@ -461,10 +489,12 @@ class QADataCollator:
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "valid_span_mask": valid_span_mask,
+            "token_msg_ids": token_msg_ids,
         }
         if has_labels:
             out["start_targets"] = start_targets
             out["end_targets"] = end_targets
+            out["target_span_pairs"] = target_span_pairs
             out["has_price"] = has_price
             out["sample_weight"] = sample_weights
         return out

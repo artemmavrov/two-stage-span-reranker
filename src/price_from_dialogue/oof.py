@@ -32,7 +32,12 @@ from price_from_dialogue.data import (
     format_dialogue,
     load_csv,
 )
-from price_from_dialogue.decoding import DialogueCandidatePool, SpanCandidate, apply_threshold
+from price_from_dialogue.decoding import (
+    DialogueCandidatePool,
+    SpanCandidate,
+    apply_threshold,
+    compute_topk_metrics,
+)
 from price_from_dialogue.metrics import NONE_LABEL, VERTICALS, compute_metrics, validate_submission
 from price_from_dialogue.model import ExtractivePriceModel
 from price_from_dialogue.plots import save_learning_curves
@@ -40,7 +45,6 @@ from price_from_dialogue.tracking import start_run
 from price_from_dialogue.train import (
     TrainConfig,
     build_optimizer,
-    predict_candidates,
     predict_topk_candidates,
     seed_everything,
 )
@@ -274,9 +278,11 @@ def run_oof_training(
         scheduler = get_cosine_schedule_with_warmup(
             optimizer, int(total_steps * cfg.warmup_ratio), total_steps
         )
-        amp_enabled = cfg.fp16 and device.type == "cuda"
+        amp_dtype = torch.bfloat16 if cfg.bf16 else torch.float16
+        amp_enabled = (cfg.fp16 or cfg.bf16) and device.type == "cuda"
+        scaler_enabled = cfg.fp16 and (not cfg.bf16) and device.type == "cuda"
         scaler = torch.amp.GradScaler(
-            "cuda", init_scale=cfg.grad_scaler_init_scale, enabled=amp_enabled
+            "cuda", init_scale=cfg.grad_scaler_init_scale, enabled=scaler_enabled
         )
 
         logger = logging.getLogger(f"price_from_dialogue.{cfg.run_name}.fold{fold_idx}")
@@ -290,7 +296,7 @@ def run_oof_training(
         logger.addHandler(fh)
         logger.addHandler(sh)
 
-        best_f1 = -1.0
+        best_sel_score = -1.0
         best_epoch = -1.0
         best_dir = fold_dir / "best_model"
         va_verticals = list(va_part["vertical"])
@@ -338,7 +344,7 @@ def run_oof_training(
                 for step, batch in enumerate(pbar, start=1):
                     inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
                     with torch.amp.autocast(
-                        device_type=device.type, dtype=torch.float16, enabled=amp_enabled
+                        device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
                     ):
                         out = model(**inputs)
                         loss = out["loss"] / cfg.grad_accum_steps
@@ -352,11 +358,11 @@ def run_oof_training(
                     if step % cfg.grad_accum_steps == 0 or step == n_loader:
                         scaler.unscale_(optimizer)
                         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                        scale_before = scaler.get_scale() if amp_enabled else 1.0
+                        scale_before = scaler.get_scale() if scaler_enabled else 1.0
                         scaler.step(optimizer)
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
-                        if not amp_enabled or scaler.get_scale() >= scale_before:
+                        if not scaler_enabled or scaler.get_scale() >= scale_before:
                             scheduler.step()
                         global_step += 1
                         if cfg.log_every_steps > 0 and global_step % cfg.log_every_steps == 0:
@@ -373,7 +379,7 @@ def run_oof_training(
                         eval_loss = 0.0
                         eval_batches = 0
 
-                        va_cands, _ = predict_candidates(
+                        va_pools_eval, _ = predict_topk_candidates(
                             model=model,
                             dialogues=va_dlgs,
                             features=va_feats,
@@ -381,20 +387,36 @@ def run_oof_training(
                             device=device,
                             batch_size=cfg.eval_batch_size,
                             use_fp16=cfg.fp16,
+                            use_bf16=cfg.bf16,
+                            top_k=top_k,
                             max_answer_tokens=cfg.max_answer_tokens,
                             n_best=cfg.n_best,
                             enforce_same_message=cfg.enforce_same_message,
+                            max_answer_chars=cfg.max_answer_chars,
+                            forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+                            filter_non_price_like=cfg.filter_non_price_like,
+                            max_per_cluster=cfg.max_per_cluster,
+                            overlap_penalty=cfg.overlap_penalty,
                             num_workers=cfg.num_workers,
                         )
+                        va_cands = [p.top1 for p in va_pools_eval]
                         va_preds = apply_threshold(
                             va_cands, threshold=0.0, cls_weight=cfg.cls_score_weight
                         )
                         va_metrics, _ = compute_metrics(va_verticals, va_targets, va_preds)
+                        va_topk = compute_topk_metrics(va_pools_eval, va_verticals, va_targets)
                         ep_log = {
                             "epoch_frac": epoch_frac,
                             "train_loss": seg_loss,
                             "val_macro_f1": va_metrics["macro_f1"],
                             **{f"val_{k}": v for k, v in va_metrics.items() if k != "macro_f1"},
+                            "val_macro_recall_at_k": va_topk["macro_recall_at_k"],
+                            "val_oracle_macro_f1": va_topk["oracle_macro_f1"],
+                            "val_routed_rate": va_topk["routed_rate"],
+                            **{
+                                f"val_recall_at_k_{v}": va_topk[f"recall_at_k_{v}"]
+                                for v in VERTICALS
+                            },
                         }
                         mlflow.log_metrics(ep_log, step=eval_counter)
                         epoch_history.append({"epoch": epoch_frac, **ep_log})
@@ -406,16 +428,27 @@ def run_oof_training(
                         )
                         mlflow.log_artifact(str(curves_png))
                         logger.info(
-                            "Fold %d Ep %.2f/%d | loss=%.4f | oof_f1=%.4f | %s",
+                            "Fold %d Ep %.2f/%d | loss=%.4f | oof_f1=%.4f | "
+                            "R@%d=%.4f (routed=%.1f%%) | %s",
                             fold_idx,
                             epoch_frac,
                             cfg.epochs,
                             seg_loss,
                             va_metrics["macro_f1"],
-                            " ".join(f"{v}={va_metrics[f'f1_{v}']:.4f}" for v in VERTICALS),
+                            top_k,
+                            va_topk["macro_recall_at_k"],
+                            100.0 * va_topk["routed_rate"],
+                            " ".join(
+                                f"{v}={va_metrics[f'f1_{v}']:.4f}/R={va_topk[f'recall_at_k_{v}']:.4f}"
+                                for v in VERTICALS
+                            ),
                         )
-                        if va_metrics["macro_f1"] > best_f1:
-                            best_f1 = va_metrics["macro_f1"]
+                        if cfg.selection_metric == "macro_recall_at_5":
+                            sel_score = va_topk["macro_recall_at_k"] + 0.05 * va_metrics["macro_f1"]
+                        else:
+                            sel_score = va_metrics["macro_f1"]
+                        if sel_score > best_sel_score:
+                            best_sel_score = sel_score
                             best_epoch = epoch_frac
                             model.save_checkpoint(best_dir)
                             tokenizer.save_pretrained(best_dir)
@@ -435,10 +468,16 @@ def run_oof_training(
                 device=device,
                 batch_size=cfg.eval_batch_size,
                 use_fp16=cfg.fp16,
+                use_bf16=cfg.bf16,
                 top_k=top_k,
                 max_answer_tokens=cfg.max_answer_tokens,
                 n_best=cfg.n_best,
                 enforce_same_message=cfg.enforce_same_message,
+                max_answer_chars=cfg.max_answer_chars,
+                forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+                filter_non_price_like=cfg.filter_non_price_like,
+                max_per_cluster=cfg.max_per_cluster,
+                overlap_penalty=cfg.overlap_penalty,
                 num_workers=cfg.num_workers,
             )
             save_candidate_pools(oof_pools, oof_cand_path)
@@ -446,8 +485,9 @@ def run_oof_training(
                 [p.top1 for p in oof_pools], threshold=0.0, cls_weight=cfg.cls_score_weight
             )
             f_metrics, _ = compute_metrics(va_verticals, va_targets, oof_preds)
-            fold_metrics[f"fold_{fold_idx}"] = f_metrics
-            mlflow.log_metrics(f_metrics)
+            f_topk = compute_topk_metrics(oof_pools, va_verticals, va_targets)
+            fold_metrics[f"fold_{fold_idx}"] = {**f_metrics, **f_topk}
+            mlflow.log_metrics({**f_metrics, **f_topk})
             mlflow.log_metric("best_epoch", best_epoch)
             mlflow.log_metric("train_seconds", time.perf_counter() - t0)
 
@@ -460,10 +500,16 @@ def run_oof_training(
                     device=device,
                     batch_size=cfg.eval_batch_size,
                     use_fp16=cfg.fp16,
+                    use_bf16=cfg.bf16,
                     top_k=top_k,
                     max_answer_tokens=cfg.max_answer_tokens,
                     n_best=cfg.n_best,
                     enforce_same_message=cfg.enforce_same_message,
+                    max_answer_chars=cfg.max_answer_chars,
+                    forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+                    filter_non_price_like=cfg.filter_non_price_like,
+                    max_per_cluster=cfg.max_per_cluster,
+                    overlap_penalty=cfg.overlap_penalty,
                     num_workers=cfg.num_workers,
                 )
                 save_candidate_pools(val_pools, val_cand_path)
@@ -477,10 +523,16 @@ def run_oof_training(
                     device=device,
                     batch_size=cfg.eval_batch_size,
                     use_fp16=cfg.fp16,
+                    use_bf16=cfg.bf16,
                     top_k=top_k,
                     max_answer_tokens=cfg.max_answer_tokens,
                     n_best=cfg.n_best,
                     enforce_same_message=cfg.enforce_same_message,
+                    max_answer_chars=cfg.max_answer_chars,
+                    forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+                    filter_non_price_like=cfg.filter_non_price_like,
+                    max_per_cluster=cfg.max_per_cluster,
+                    overlap_penalty=cfg.overlap_penalty,
                     num_workers=cfg.num_workers,
                 )
                 save_candidate_pools(test_pools, test_cand_path)
@@ -551,6 +603,9 @@ def run_oof_training(
             list(train_df["vertical"]), list(train_df["target"]), oracle_preds
         )
         summary["oof_oracle_top_k_metrics"] = oracle_metrics
+        summary["oof_topk_metrics"] = compute_topk_metrics(
+            ordered_oof, list(train_df["vertical"]), list(train_df["target"])
+        )
 
         oof_rows: list[dict[str, Any]] = []
         error_rows: list[dict[str, Any]] = []
@@ -627,6 +682,9 @@ def run_oof_training(
                 list(val_df["vertical"]), list(val_df["target"]), val_preds
             )
             summary["fold_avg_val_metrics"] = val_metrics
+            summary["fold_avg_val_topk_metrics"] = compute_topk_metrics(
+                merged_val, list(val_df["vertical"]), list(val_df["target"])
+            )
             pd.DataFrame(
                 {
                     "chat_id": val_df["chat_id"].astype(str),

@@ -48,6 +48,7 @@ class LLMModelConfig:
     dtype: str = "bfloat16"
     attn_implementation: str = "sdpa"
     drop_vision_tower: bool = True
+    keep_embeddings_bf16: bool = False
     gradient_checkpointing: bool = True
     enable_thinking: bool = False
     lora_r: int = 16
@@ -238,6 +239,15 @@ def load_model_for_training(
             use_gradient_checkpointing=cfg.gradient_checkpointing,
             gradient_checkpointing_kwargs={"use_reentrant": False},
         )
+        if cfg.keep_embeddings_bf16 and torch_dtype == torch.bfloat16:
+            # Keep frozen vocab tables in bf16 to save 2-4 GB VRAM on large vocabularies.
+            for mod in (model.get_input_embeddings(), model.get_output_embeddings()):
+                if mod is not None:
+                    for p in mod.parameters():
+                        if not p.requires_grad and p.dtype == torch.float32:
+                            p.data = p.data.to(torch.bfloat16)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     elif cfg.gradient_checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         if hasattr(model, "enable_input_require_grads"):

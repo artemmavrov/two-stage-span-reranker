@@ -23,6 +23,13 @@ class ModelConfig:
     attn_implementation: str = "sdpa"
     gradient_checkpointing: bool = False
     qa_head_hidden_dim: int = 0
+    biaffine_dim: int = 0
+    max_span_len: int = 12
+    joint_span_weight: float = 0.0
+    boundary_loss_weight: float = 1.0
+    topk_rank_weight: float = 0.0
+    topk_rank_k: int = 5
+    topk_rank_margin: float = 1.5
 
 
 def _multi_target_nll(
@@ -95,13 +102,89 @@ class ExtractivePriceModel(nn.Module):
             self.qa_outputs = nn.Linear(hidden_size, 2)
         self.cls_head = nn.Linear(hidden_size, 1) if cfg.aux_cls_weight > 0.0 else None
 
+        if cfg.biaffine_dim > 0:
+            d = int(cfg.biaffine_dim)
+            self.span_start_proj: nn.Module | None = nn.Sequential(
+                nn.Linear(hidden_size, d),
+                nn.GELU(),
+                nn.LayerNorm(d),
+            )
+            self.span_end_proj: nn.Module | None = nn.Sequential(
+                nn.Linear(hidden_size, d),
+                nn.GELU(),
+                nn.LayerNorm(d),
+            )
+            self.span_len_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(max(int(cfg.max_span_len), 1))
+            )
+        else:
+            self.span_start_proj = None
+            self.span_end_proj = None
+            self.span_len_bias = None
+
+    def _compute_banded_span_logits(
+        self,
+        hidden: torch.Tensor,
+        start_logits: torch.Tensor,
+        end_logits: torch.Tensor,
+        valid_span_mask: torch.Tensor,
+        token_msg_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len = start_logits.shape
+        device = start_logits.device
+        max_l = min(max(int(self.cfg.max_span_len), 1), seq_len)
+
+        end_padded = F.pad(end_logits, (0, max_l - 1), value=NEG_INF)
+        end_banded = end_padded.unfold(dimension=1, size=max_l, step=1)
+        span_scores = start_logits.unsqueeze(2) + end_banded
+
+        if self.span_start_proj is not None and self.span_end_proj is not None:
+            u = (
+                sum(self.span_start_proj(drop(hidden)) for drop in self.dropouts)
+                / len(self.dropouts)
+            ).float()
+            v = (
+                sum(self.span_end_proj(drop(hidden)) for drop in self.dropouts)
+                / len(self.dropouts)
+            ).float()
+            v_padded = F.pad(v, (0, 0, 0, max_l - 1), value=0.0)
+            v_banded = v_padded.unfold(dimension=1, size=max_l, step=1)
+            scale = float(self.cfg.biaffine_dim) ** -0.5
+            biaffine = torch.einsum("btd,btdl->btl", u, v_banded) * scale
+            span_scores = span_scores + biaffine
+            if self.span_len_bias is not None:
+                span_scores = span_scores + self.span_len_bias[:max_l].float().view(1, 1, max_l)
+
+        idx_end = torch.arange(seq_len, device=device).unsqueeze(1) + torch.arange(
+            max_l, device=device
+        ).unsqueeze(0)
+        in_bounds = (idx_end < seq_len).unsqueeze(0)
+        valid_start = valid_span_mask.clone()
+        valid_start[:, 0] = False
+        valid_end_padded = F.pad(valid_span_mask, (0, max_l - 1), value=False)
+        valid_end_banded = valid_end_padded.unfold(dimension=1, size=max_l, step=1)
+        span_valid_mask = in_bounds & valid_start.unsqueeze(2) & valid_end_banded
+
+        if token_msg_ids is not None:
+            msg_end_padded = F.pad(token_msg_ids, (0, max_l - 1), value=-2)
+            msg_end_banded = msg_end_padded.unfold(dimension=1, size=max_l, step=1)
+            same_msg = (token_msg_ids.unsqueeze(2) < 0) | (
+                token_msg_ids.unsqueeze(2) == msg_end_banded
+            )
+            span_valid_mask = span_valid_mask & same_msg
+
+        span_logits = span_scores.masked_fill(~span_valid_mask, NEG_INF)
+        return span_logits, span_valid_mask
+
     def forward(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         valid_span_mask: torch.Tensor,
+        token_msg_ids: torch.Tensor | None = None,
         start_targets: torch.Tensor | None = None,
         end_targets: torch.Tensor | None = None,
+        target_span_pairs: torch.Tensor | None = None,
         has_price: torch.Tensor | None = None,
         sample_weight: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
@@ -120,6 +203,23 @@ class ExtractivePriceModel(nn.Module):
             "start_logits": start_logits,
             "end_logits": end_logits,
         }
+
+        use_span_head = (
+            self.span_start_proj is not None
+            or self.cfg.joint_span_weight > 0.0
+            or self.cfg.topk_rank_weight > 0.0
+        )
+        span_logits: torch.Tensor | None = None
+        span_valid_mask: torch.Tensor | None = None
+        if use_span_head:
+            span_logits, span_valid_mask = self._compute_banded_span_logits(
+                hidden=hidden,
+                start_logits=start_logits,
+                end_logits=end_logits,
+                valid_span_mask=valid_span_mask,
+                token_msg_ids=token_msg_ids,
+            )
+            result["span_logits"] = span_logits
 
         cls_logits: torch.Tensor | None = None
         if self.cls_head is not None:
@@ -146,9 +246,85 @@ class ExtractivePriceModel(nn.Module):
                 label_smoothing=eps,
                 sample_weight=sample_weight,
             )
-            span_loss = 0.5 * (start_loss + end_loss)
-            loss = span_loss
-            result["span_loss"] = span_loss
+            boundary_loss = 0.5 * (start_loss + end_loss)
+            loss = float(self.cfg.boundary_loss_weight) * boundary_loss
+            result["span_loss"] = boundary_loss
+
+            if (
+                span_logits is not None
+                and span_valid_mask is not None
+                and (self.cfg.joint_span_weight > 0.0 or self.cfg.topk_rank_weight > 0.0)
+            ):
+                bsz, seq_len, max_l = span_logits.shape
+                device = span_logits.device
+                span_target_mask = torch.zeros(
+                    (bsz, seq_len, max_l), dtype=torch.bool, device=device
+                )
+                if target_span_pairs is not None:
+                    s_idx = target_span_pairs[:, :, 0]
+                    e_idx = target_span_pairs[:, :, 1]
+                    d_idx = e_idx - s_idx
+                    ok = (s_idx >= 1) & (s_idx < seq_len) & (d_idx >= 0) & (d_idx < max_l)
+                    b_ok, m_ok = ok.nonzero(as_tuple=True)
+                    span_target_mask[b_ok, s_idx[b_ok, m_ok], d_idx[b_ok, m_ok]] = True
+                else:
+                    s_pos = start_targets.clone()
+                    s_pos[:, 0] = False
+                    e_padded = F.pad(end_targets, (0, max_l - 1), value=False)
+                    e_banded = e_padded.unfold(dimension=1, size=max_l, step=1)
+                    span_target_mask = s_pos.unsqueeze(2) & e_banded
+
+                span_target_mask = span_target_mask & span_valid_mask
+                has_pos_span = span_target_mask.any(dim=(1, 2))
+
+                if self.cfg.joint_span_weight > 0.0:
+                    null_score = (start_logits[:, 0] + end_logits[:, 0]).unsqueeze(1)
+                    flat_logits = torch.cat([null_score, span_logits.reshape(bsz, -1)], dim=1)
+                    flat_valid = torch.cat(
+                        [
+                            torch.ones((bsz, 1), dtype=torch.bool, device=device),
+                            span_valid_mask.reshape(bsz, -1),
+                        ],
+                        dim=1,
+                    )
+                    flat_target = torch.cat(
+                        [(~has_pos_span).unsqueeze(1), span_target_mask.reshape(bsz, -1)],
+                        dim=1,
+                    )
+                    joint_loss = _multi_target_nll(
+                        flat_logits,
+                        flat_target,
+                        flat_valid,
+                        label_smoothing=eps,
+                        sample_weight=sample_weight,
+                    )
+                    loss = loss + float(self.cfg.joint_span_weight) * joint_loss
+                    result["joint_span_loss"] = joint_loss
+
+                if self.cfg.topk_rank_weight > 0.0:
+                    pos_score = span_logits.masked_fill(~span_target_mask, NEG_INF).amax(
+                        dim=(1, 2)
+                    )
+                    neg_mask = span_valid_mask & (~span_target_mask)
+                    neg_flat = span_logits.masked_fill(~neg_mask, NEG_INF).reshape(bsz, -1)
+                    k_rank = min(max(int(self.cfg.topk_rank_k), 1), neg_flat.size(1))
+                    kth_neg = torch.topk(neg_flat, k=k_rank, dim=-1).values[:, -1]
+                    rank_active = has_pos_span & (kth_neg > (NEG_INF * 0.5))
+                    if rank_active.any():
+                        raw_rank = F.softplus(
+                            kth_neg - pos_score + float(self.cfg.topk_rank_margin)
+                        )
+                        w = (
+                            sample_weight.float()
+                            if sample_weight is not None
+                            else torch.ones(bsz, device=device, dtype=torch.float32)
+                        )
+                        w_act = w * rank_active.float()
+                        topk_rank_loss = (raw_rank * w_act).sum() / w_act.sum().clamp(min=1e-6)
+                    else:
+                        topk_rank_loss = span_logits.sum() * 0.0
+                    loss = loss + float(self.cfg.topk_rank_weight) * topk_rank_loss
+                    result["topk_rank_loss"] = topk_rank_loss
 
             if cls_logits is not None and has_price is not None:
                 cls_targets = has_price.float()

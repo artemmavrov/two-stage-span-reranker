@@ -32,3 +32,39 @@ def test_decode_window_enforces_same_message() -> None:
     # Best same-message pair is (2, 2) with score 4+5=9, rather than cross-message (1, 2) with 10.
     assert cand.text == "200"
     assert cand.span_score == 9.0
+
+
+def test_diverse_topk_caps_overlapping_clones_and_surfaces_second_price() -> None:
+    from price_from_dialogue.decoding import decode_window_topk
+
+    text = "Покупатель: 180 заберу без вопросов. Или 190\n"
+    # Tokens: 0=CLS, 1="180", 2="заберу", 3="без", 4="вопросов", 5="190"
+    offsets = [(0, 0), (12, 15), (16, 22), (23, 26), (27, 35), (41, 44)]
+    feat = QAFeature(
+        sample_idx=0,
+        chat_id="1",
+        input_ids=[1, 2, 3, 4, 5, 6],
+        attention_mask=[1] * 6,
+        offset_mapping=offsets,
+        token_msg_ids=[-1, 0, 0, 0, 0, 0],
+        valid_span_mask=[True] * 6,
+    )
+    start_logits = np.array([0.0, 8.0, -2.0, -2.0, -2.0, 3.0], dtype=np.float32)
+    end_logits = np.array([0.0, 5.0, 4.0, 3.5, 3.0, 3.0], dtype=np.float32)
+
+    _, cands = decode_window_topk(
+        feat,
+        start_logits,
+        end_logits,
+        text,
+        top_k=3,
+        max_answer_tokens=6,
+        max_answer_chars=32,
+        forbid_mid_alpha_word=True,
+        filter_non_price_like=True,
+        max_per_cluster=2,
+        overlap_penalty=2.0,
+    )
+    texts = [c.text for c in cands]
+    assert texts[0] == "180"
+    assert "190" in texts

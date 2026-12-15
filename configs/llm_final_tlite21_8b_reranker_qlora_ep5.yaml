@@ -1,0 +1,60 @@
+run_name: llm_final_tlite21_8b_reranker_qlora_ep5
+experiment_name: price_from_dialogue
+mode: train
+train_path: ../data/train.csv
+val_path: ../data/val.csv
+test_path: ../data/test.csv
+train_pools_path: outputs/oof_ablation2_top5_biaffine/oof_candidates_top5.jsonl
+val_pools_path: outputs/oof_ablation2_top5_biaffine/val_candidates_top5.jsonl
+test_pools_path: outputs/oof_ablation2_top5_biaffine/test_candidates_top5.jsonl
+extra_val_union_csv: null
+extra_test_union_csv: null
+output_dir: outputs/llm_final_tlite21_8b_reranker_qlora_ep5
+eval_prefix: top5enc
+
+model:
+  model_name: t-tech/T-lite-it-2.1
+  load_in_4bit: true
+  bnb_4bit_quant_type: nf4
+  bnb_4bit_use_double_quant: true
+  dtype: bfloat16
+  attn_implementation: sdpa
+  drop_vision_tower: false
+  keep_embeddings_bf16: true
+  gradient_checkpointing: true
+  enable_thinking: false
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  use_rslora: false
+
+max_candidates: 5
+union_max_candidates: 5
+route_only: true
+max_dialogue_chars: 4800
+max_seq_len: 1536
+use_seq_buckets: false
+collapse_media_spam: true
+few_shot: false
+tta_reverse: true
+inject_missed_services: false
+save_all_eval_adapters: true
+save_trainer_state: true
+
+epochs: 5.0
+eval_every_epochs: 0.5
+batch_size: 4
+grad_accum_steps: 4
+eval_batch_size: 16
+learning_rate: 8.0e-5
+weight_decay: 0.02
+warmup_ratio: 0.06
+max_grad_norm: 1.0
+label_smoothing: 0.02
+use_8bit_adam: true
+vertical_weights:
+  Goods: 1.0
+  Transport: 1.0
+  Realty: 1.0
+  Services: 2.0
+seed: 42

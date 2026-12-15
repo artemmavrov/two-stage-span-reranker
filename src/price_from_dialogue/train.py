@@ -36,6 +36,7 @@ from price_from_dialogue.decoding import (
     SpanCandidate,
     aggregate_dialogue_topk,
     apply_threshold,
+    compute_topk_metrics,
     tune_global_threshold,
 )
 from price_from_dialogue.metrics import VERTICALS, compute_metrics, validate_submission
@@ -81,16 +82,23 @@ class TrainConfig:
     warmup_ratio: float = 0.1
     max_grad_norm: float = 1.0
     fp16: bool = True
+    bf16: bool = False
     grad_scaler_init_scale: float = 2048.0
     seed: int = 42
     num_workers: int = 2
     log_every_steps: int = 50
 
     max_answer_tokens: int = 16
+    max_answer_chars: int = 0
+    forbid_mid_alpha_word: bool = False
+    filter_non_price_like: bool = False
+    max_per_cluster: int = 0
+    overlap_penalty: float = 0.0
     n_best: int = 20
     top_k_candidates: int = 5
     enforce_same_message: bool = True
     cls_score_weight: float = 0.0
+    selection_metric: str = "macro_f1"
     generate_test_predictions: bool = True
 
     @classmethod
@@ -165,10 +173,16 @@ def predict_topk_candidates(
     device: torch.device,
     batch_size: int = 32,
     use_fp16: bool = True,
+    use_bf16: bool = False,
     top_k: int = 5,
     max_answer_tokens: int = 16,
     n_best: int = 20,
     enforce_same_message: bool = True,
+    max_answer_chars: int = 0,
+    forbid_mid_alpha_word: bool = False,
+    filter_non_price_like: bool = False,
+    max_per_cluster: int = 0,
+    overlap_penalty: float = 0.0,
     num_workers: int = 2,
 ) -> tuple[list[DialogueCandidatePool], float | None]:
     model.eval()
@@ -187,15 +201,18 @@ def predict_topk_candidates(
     all_start: list[np.ndarray | None] = [None] * len(features)
     all_end: list[np.ndarray | None] = [None] * len(features)
     all_cls: list[float | None] = [None] * len(features)
+    all_span: list[np.ndarray | None] = [None] * len(features)
     has_cls = model.cls_head is not None
+    has_span = False
     losses: list[float] = []
 
-    amp_enabled = use_fp16 and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    amp_enabled = (use_fp16 or use_bf16) and device.type == "cuda"
     cursor = 0
     for batch in loader:
         bsz = batch["input_ids"].size(0)
         inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
             out = model(**inputs)
 
         if "loss" in out:
@@ -204,6 +221,9 @@ def predict_topk_candidates(
         s_np = out["start_logits"].detach().cpu().numpy()
         e_np = out["end_logits"].detach().cpu().numpy()
         c_np = out["cls_logits"].detach().cpu().numpy() if has_cls and "cls_logits" in out else None
+        sp_np = out["span_logits"].detach().cpu().numpy() if "span_logits" in out else None
+        if sp_np is not None:
+            has_span = True
 
         for j in range(bsz):
             orig_idx = order[cursor + j]
@@ -212,11 +232,14 @@ def predict_topk_candidates(
             all_end[orig_idx] = e_np[j, :seq_len]
             if c_np is not None:
                 all_cls[orig_idx] = float(c_np[j])
+            if sp_np is not None:
+                all_span[orig_idx] = sp_np[j, :seq_len]
         cursor += bsz
 
     start_list = [arr for arr in all_start if arr is not None]
     end_list = [arr for arr in all_end if arr is not None]
     cls_list = [float(x) for x in all_cls if x is not None] if has_cls else None
+    span_list = [arr for arr in all_span if arr is not None] if has_span else None
 
     pools = aggregate_dialogue_topk(
         dialogues=dialogues,
@@ -224,10 +247,16 @@ def predict_topk_candidates(
         all_start_logits=start_list,
         all_end_logits=end_list,
         all_cls_logits=cls_list,
+        all_span_logits=span_list,
         top_k=top_k,
         max_answer_tokens=max_answer_tokens,
         n_best=n_best,
         enforce_same_message=enforce_same_message,
+        max_answer_chars=max_answer_chars,
+        forbid_mid_alpha_word=forbid_mid_alpha_word,
+        filter_non_price_like=filter_non_price_like,
+        max_per_cluster=max_per_cluster,
+        overlap_penalty=overlap_penalty,
     )
     mean_loss = float(np.mean(losses)) if losses else None
     return pools, mean_loss
@@ -373,9 +402,11 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     warmup_steps = int(total_steps * cfg.warmup_ratio)
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
-    amp_enabled = cfg.fp16 and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if cfg.bf16 else torch.float16
+    amp_enabled = (cfg.fp16 or cfg.bf16) and device.type == "cuda"
+    scaler_enabled = cfg.fp16 and (not cfg.bf16) and device.type == "cuda"
     scaler = torch.amp.GradScaler(
-        "cuda", init_scale=cfg.grad_scaler_init_scale, enabled=amp_enabled
+        "cuda", init_scale=cfg.grad_scaler_init_scale, enabled=scaler_enabled
     )
 
     val_verticals = list(val_df["vertical"])
@@ -390,7 +421,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
     if device.type == "cuda":
         params["gpu_name"] = torch.cuda.get_device_name(0)
 
-    best_macro_f1 = -1.0
+    best_selection_score = -1.0
     best_epoch = -1.0
     best_model_dir = output_dir / "best_model"
 
@@ -484,7 +515,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 init_metrics["macro_f1"],
                 " ".join(f"{v}={init_metrics[f'f1_{v}']:.4f}" for v in active_verticals),
             )
-            best_macro_f1 = init_metrics["macro_f1"]
+            best_selection_score = init_metrics["macro_f1"]
             best_epoch = 0.0
             model.save_checkpoint(best_model_dir)
             tokenizer.save_pretrained(best_model_dir)
@@ -505,7 +536,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             for step, batch in enumerate(pbar, start=1):
                 inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
                 with torch.amp.autocast(
-                    device_type=device.type, dtype=torch.float16, enabled=amp_enabled
+                    device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
                 ):
                     out = model(**inputs)
                     loss = out["loss"] / cfg.grad_accum_steps
@@ -522,11 +553,11 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 if step % cfg.grad_accum_steps == 0 or step == n_loader:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                    scale_before = scaler.get_scale() if amp_enabled else 1.0
+                    scale_before = scaler.get_scale() if scaler_enabled else 1.0
                     scaler.step(optimizer)
                     scaler.update()
                     optimizer.zero_grad(set_to_none=True)
-                    if not amp_enabled or scaler.get_scale() >= scale_before:
+                    if not scaler_enabled or scaler.get_scale() >= scale_before:
                         scheduler.step()
                     global_opt_step += 1
 
@@ -553,7 +584,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                     eval_window_loss = 0.0
                     eval_window_batches = 0
 
-                    val_candidates, val_loss = predict_candidates(
+                    val_pools_eval, val_loss = predict_topk_candidates(
                         model=model,
                         dialogues=val_dialogues,
                         features=val_features,
@@ -561,11 +592,19 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                         device=device,
                         batch_size=cfg.eval_batch_size,
                         use_fp16=cfg.fp16,
+                        use_bf16=cfg.bf16,
+                        top_k=cfg.top_k_candidates,
                         max_answer_tokens=cfg.max_answer_tokens,
                         n_best=cfg.n_best,
                         enforce_same_message=cfg.enforce_same_message,
+                        max_answer_chars=cfg.max_answer_chars,
+                        forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+                        filter_non_price_like=cfg.filter_non_price_like,
+                        max_per_cluster=cfg.max_per_cluster,
+                        overlap_penalty=cfg.overlap_penalty,
                         num_workers=cfg.num_workers,
                     )
+                    val_candidates = [p.top1 for p in val_pools_eval]
                     val_preds = apply_threshold(
                         val_candidates, threshold=0.0, cls_weight=cfg.cls_score_weight
                     )
@@ -574,12 +613,22 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                     val_metrics["macro_f1"] = sum(
                         val_metrics[f"f1_{v}"] for v in active_verticals
                     ) / len(active_verticals)
+                    topk_metrics = compute_topk_metrics(
+                        val_pools_eval, val_verticals, val_targets, active_verticals
+                    )
 
                     epoch_log: dict[str, float] = {
                         "epoch_frac": epoch_frac,
                         "train_loss": seg_loss,
                         "val_macro_f1": val_metrics["macro_f1"],
                         **{f"val_{k}": v for k, v in val_metrics.items() if k != "macro_f1"},
+                        "val_macro_recall_at_k": topk_metrics["macro_recall_at_k"],
+                        "val_oracle_macro_f1": topk_metrics["oracle_macro_f1"],
+                        "val_routed_rate": topk_metrics["routed_rate"],
+                        **{
+                            f"val_recall_at_k_{v}": topk_metrics[f"recall_at_k_{v}"]
+                            for v in active_verticals
+                        },
                     }
                     if val_loss is not None:
                         epoch_log["val_loss"] = val_loss
@@ -599,16 +648,31 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                     mlflow.log_artifact(str(history_csv))
 
                     logger.info(
-                        "Epoch %.2f/%d | train_loss=%.4f | val_macro_f1=%.4f | %s",
+                        "Epoch %.2f/%d | train_loss=%.4f | val_f1=%.4f | "
+                        "R@%d=%.4f (oracle=%.4f routed=%.1f%%) | %s",
                         epoch_frac,
                         cfg.epochs,
                         seg_loss,
                         val_metrics["macro_f1"],
-                        " ".join(f"{v}={val_metrics[f'f1_{v}']:.4f}" for v in active_verticals),
+                        cfg.top_k_candidates,
+                        topk_metrics["macro_recall_at_k"],
+                        topk_metrics["oracle_macro_f1"],
+                        100.0 * topk_metrics["routed_rate"],
+                        " ".join(
+                            f"{v}={val_metrics[f'f1_{v}']:.4f}/R={topk_metrics[f'recall_at_k_{v}']:.4f}"
+                            for v in active_verticals
+                        ),
                     )
 
-                    if val_metrics["macro_f1"] > best_macro_f1:
-                        best_macro_f1 = val_metrics["macro_f1"]
+                    if cfg.selection_metric == "macro_recall_at_5":
+                        sel_score = topk_metrics["macro_recall_at_k"] + 0.05 * val_metrics[
+                            "macro_f1"
+                        ]
+                    else:
+                        sel_score = val_metrics["macro_f1"]
+
+                    if sel_score > best_selection_score:
+                        best_selection_score = sel_score
                         best_epoch = epoch_frac
                         model.save_checkpoint(best_model_dir)
                         tokenizer.save_pretrained(best_model_dir)
@@ -630,12 +694,22 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
             device=device,
             batch_size=cfg.eval_batch_size,
             use_fp16=cfg.fp16,
+            use_bf16=cfg.bf16,
             top_k=cfg.top_k_candidates,
             max_answer_tokens=cfg.max_answer_tokens,
             n_best=cfg.n_best,
             enforce_same_message=cfg.enforce_same_message,
+            max_answer_chars=cfg.max_answer_chars,
+            forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+            filter_non_price_like=cfg.filter_non_price_like,
+            max_per_cluster=cfg.max_per_cluster,
+            overlap_penalty=cfg.overlap_penalty,
             num_workers=cfg.num_workers,
         )
+        final_topk_metrics = compute_topk_metrics(
+            val_pools, val_verticals, val_targets, active_verticals
+        )
+        mlflow.log_metrics(final_topk_metrics)
         val_cand_path = save_candidate_pools(
             val_pools, output_dir / f"val_candidates_top{cfg.top_k_candidates}.jsonl"
         )
@@ -706,7 +780,9 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
         summary = {
             "best_epoch": best_epoch,
             "train_seconds": round(train_seconds, 1),
+            "selection_metric": cfg.selection_metric,
             "default_threshold_metrics": final_metrics,
+            "topk_metrics": final_topk_metrics,
             "tuned_threshold": tuned_thr,
             "tuned_metrics": tuned_metrics,
             "per_vertical_stats": {v: asdict(st) for v, st in final_stats.items()},
@@ -743,10 +819,16 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
                 device=device,
                 batch_size=cfg.eval_batch_size,
                 use_fp16=cfg.fp16,
+                use_bf16=cfg.bf16,
                 top_k=cfg.top_k_candidates,
                 max_answer_tokens=cfg.max_answer_tokens,
                 n_best=cfg.n_best,
                 enforce_same_message=cfg.enforce_same_message,
+                max_answer_chars=cfg.max_answer_chars,
+                forbid_mid_alpha_word=cfg.forbid_mid_alpha_word,
+                filter_non_price_like=cfg.filter_non_price_like,
+                max_per_cluster=cfg.max_per_cluster,
+                overlap_penalty=cfg.overlap_penalty,
                 num_workers=cfg.num_workers,
             )
             test_cand_path = save_candidate_pools(

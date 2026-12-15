@@ -5,17 +5,14 @@ import re
 from typing import Any
 
 from price_from_dialogue.data import _collapse_consecutive_media
-from price_from_dialogue.decoding import DialogueCandidatePool
-from price_from_dialogue.metrics import NONE_LABEL
-
-PRICE_LIKE_RE = re.compile(
-    r"\d|тыс|тыщ|сотен|сотн|сотк|лям|млн|милл|мильон|рубл|руб\b|косар|касар|рубас|пятихат|"
-    r"штук|полтор|полтин|пол\s*цен|пятьсот|триста|двести|четыреста|шестьсот|семьсот|"
-    r"восемьсот|девятьсот|двадцат|тридцат|сорок|пятьдесят|шестьдесят|семьдесят|восемьдесят|"
-    r"девяност|сто\b|два\b|двух\b|три\b|трех\b|трёх\b|четыр|пять|шесть|семь|восем|девят|"
-    r"десят|одиннадцат|двенадцат|пятнадцат",
-    re.IGNORECASE,
+from price_from_dialogue.decoding import (
+    PRICE_LIKE_RE as PRICE_LIKE_RE,
 )
+from price_from_dialogue.decoding import (
+    DialogueCandidatePool,
+    is_price_like,
+)
+from price_from_dialogue.metrics import NONE_LABEL
 
 RERANKER_SYSTEM_PROMPT = (
     "Ты эксперт по анализу диалогов Авито. Определи максимальную цену, за которую ПОКУПАТЕЛЬ "
@@ -171,10 +168,6 @@ E2E_FEW_SHOT: list[tuple[str, str]] = [
         "NONE",
     ),
 ]
-
-
-def is_price_like(text: str) -> bool:
-    return bool(PRICE_LIKE_RE.search(text))
 
 
 def extract_buyer_texts(payload: str) -> list[str]:

@@ -69,9 +69,15 @@ def load_inference_settings(checkpoint_dir: Path | str) -> dict[str, Any]:
                 "pair_vertical": bool(raw.get("pair_vertical", False)),
                 "mask_seller_logits": bool(raw.get("mask_seller_logits", True)),
                 "max_answer_tokens": int(raw.get("max_answer_tokens", 16)),
+                "max_answer_chars": int(raw.get("max_answer_chars", 0)),
+                "forbid_mid_alpha_word": bool(raw.get("forbid_mid_alpha_word", False)),
+                "filter_non_price_like": bool(raw.get("filter_non_price_like", False)),
+                "max_per_cluster": int(raw.get("max_per_cluster", 0)),
+                "overlap_penalty": float(raw.get("overlap_penalty", 0.0)),
                 "n_best": int(raw.get("n_best", 20)),
                 "enforce_same_message": bool(raw.get("enforce_same_message", True)),
                 "fp16": bool(raw.get("fp16", True)),
+                "bf16": bool(raw.get("bf16", False)),
                 "num_workers": int(raw.get("num_workers", 2)),
             }
     return {
@@ -83,9 +89,15 @@ def load_inference_settings(checkpoint_dir: Path | str) -> dict[str, Any]:
         "pair_vertical": False,
         "mask_seller_logits": True,
         "max_answer_tokens": 16,
+        "max_answer_chars": 0,
+        "forbid_mid_alpha_word": False,
+        "filter_non_price_like": False,
+        "max_per_cluster": 0,
+        "overlap_penalty": 0.0,
         "n_best": 20,
         "enforce_same_message": True,
         "fp16": True,
+        "bf16": False,
         "num_workers": 2,
     }
 
@@ -137,10 +149,16 @@ def extract_candidates_for_checkpoint(
         device=device,
         batch_size=settings["batch_size"],
         use_fp16=settings["fp16"],
+        use_bf16=settings["bf16"],
         top_k=top_k,
         max_answer_tokens=settings["max_answer_tokens"],
         n_best=settings["n_best"],
         enforce_same_message=settings["enforce_same_message"],
+        max_answer_chars=settings["max_answer_chars"],
+        forbid_mid_alpha_word=settings["forbid_mid_alpha_word"],
+        filter_non_price_like=settings["filter_non_price_like"],
+        max_per_cluster=settings["max_per_cluster"],
+        overlap_penalty=settings["overlap_penalty"],
         num_workers=settings["num_workers"],
     )
     save_candidate_pools(pools, output_path)
