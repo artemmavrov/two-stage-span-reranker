@@ -9,11 +9,14 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "accelerate>=1.0.0",
+    "bitsandbytes>=0.45.0",
     "catboost>=1.2.10",
+    "huggingface-hub>=0.28.0",
     "matplotlib>=3.9.0",
     "mlflow>=3.18.1",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
+    "peft>=0.14.0",
     "protobuf>=5.0.0",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
@@ -26,6 +29,8 @@ dependencies = [
 ]
 
 [project.scripts]
+download-models = "price_from_dialogue.download:main"
+infer = "price_from_dialogue.inference:main"
 mlflow-ui = "price_from_dialogue.tracking:start_ui"
 
 [build-system]
@@ -47,3 +52,4 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

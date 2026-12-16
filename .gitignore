@@ -187,6 +187,7 @@ mlflow.db
 mlflow.db-shm
 mlflow.db-wal
 
-# Project outputs
+# Project outputs & downloaded model weights
+models/
 outputs/
 answer.csv

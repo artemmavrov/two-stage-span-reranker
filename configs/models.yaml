@@ -1,0 +1,125 @@
+hf_repo_id: artemmavrov/ru-seq-artifacts-v1
+default_profile: qwen-reranker
+default_models_dir: models
+
+artifacts:
+  enc-biaffine-top5:
+    kind: encoder
+    description: RuModernBERT-base with Banded Biaffine head optimized for Top-5 candidate recall
+    required_files:
+      - config.json
+      - model.safetensors
+      - model_config.json
+      - resolved_config.yaml
+      - tokenizer.json
+      - tokenizer_config.json
+
+  enc-span-weighted:
+    kind: encoder
+    description: RuModernBERT-base extractive span model with vertical class weighting
+    required_files:
+      - config.json
+      - model.safetensors
+      - model_config.json
+      - resolved_config.yaml
+      - tokenizer.json
+      - tokenizer_config.json
+
+  lora-qwen35-4b:
+    kind: lora_adapter
+    base_model: Qwen/Qwen3.5-4B
+    description: LoRA reranker adapter (r=16, alpha=32) for Qwen/Qwen3.5-4B
+    required_files:
+      - adapter_config.json
+      - adapter_model.safetensors
+
+  lora-tlite21-8b:
+    kind: lora_adapter
+    base_model: t-tech/T-lite-it-2.1
+    description: QLoRA reranker adapter (r=16, alpha=32) for t-tech/T-lite-it-2.1
+    required_files:
+      - adapter_config.json
+      - adapter_model.safetensors
+
+profiles:
+  qwen-reranker:
+    kind: two_stage_llm
+    display_name: Qwen3.5-4B Reranker + Biaffine Encoder (Default)
+    description: >-
+      Primary production pipeline: Banded Biaffine RuModernBERT top-5 candidate
+      retriever followed by Qwen3.5-4B LoRA reranker with reverse-order TTA.
+      Best quality-to-compute ratio.
+    val_macro_f1: 0.92165
+    test_macro_f1: 0.93266
+    branches:
+      - name: qwen_biaffine
+        encoder_artifact: enc-biaffine-top5
+        llm_base_model: Qwen/Qwen3.5-4B
+        llm_adapter_artifact: lora-qwen35-4b
+        load_in_4bit: false
+        drop_vision_tower: true
+        use_seq_buckets: true
+        tta_reverse: true
+        max_candidates: 5
+        max_seq_len: 1536
+        eval_batch_size: 16
+        weight: 1.0
+
+  ensemble-champion:
+    kind: ensemble_llm
+    display_name: Cross-Family 3-Way LLM Ensemble (Best Test Score)
+    description: >-
+      Highest-scoring 3-way equal-weight probability blend across two LLM families
+      (Qwen3.5-4B + T-lite-it-2.1 8B) and two Stage-1 encoders (Biaffine + Span).
+      Higher compute cost; best accuracy.
+    val_macro_f1: 0.92549
+    test_macro_f1: 0.93918
+    branches:
+      - name: qwen_biaffine
+        encoder_artifact: enc-biaffine-top5
+        llm_base_model: Qwen/Qwen3.5-4B
+        llm_adapter_artifact: lora-qwen35-4b
+        load_in_4bit: false
+        drop_vision_tower: true
+        use_seq_buckets: true
+        tta_reverse: true
+        max_candidates: 5
+        max_seq_len: 1536
+        eval_batch_size: 16
+        weight: 1.0
+      - name: qwen_span
+        encoder_artifact: enc-span-weighted
+        llm_base_model: Qwen/Qwen3.5-4B
+        llm_adapter_artifact: lora-qwen35-4b
+        load_in_4bit: false
+        drop_vision_tower: true
+        use_seq_buckets: true
+        tta_reverse: true
+        max_candidates: 5
+        max_seq_len: 1536
+        eval_batch_size: 16
+        weight: 1.0
+      - name: tlite_biaffine
+        encoder_artifact: enc-biaffine-top5
+        llm_base_model: t-tech/T-lite-it-2.1
+        llm_adapter_artifact: lora-tlite21-8b
+        load_in_4bit: true
+        drop_vision_tower: false
+        use_seq_buckets: false
+        tta_reverse: true
+        max_candidates: 5
+        max_seq_len: 1536
+        eval_batch_size: 16
+        weight: 1.0
+
+  encoder-fast:
+    kind: encoder_only
+    display_name: Fast Single-Stage Span Encoder (No LLM)
+    description: >-
+      Lightweight single-stage RuModernBERT extractive span model with no LLM
+      reranking. Fast inference on CPU or low-VRAM GPU.
+    val_macro_f1: 0.90165
+    test_macro_f1: 0.88218
+    encoder_artifact: enc-span-weighted
+    threshold: 0.0
+    cls_score_weight: 0.0
