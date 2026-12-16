@@ -119,6 +119,9 @@ def _load_base_model(cfg: LLMModelConfig, torch_dtype: torch.dtype) -> nn.Module
         load_kwargs["device_map"] = {"": 0} if torch.cuda.is_available() else "auto"
     else:
         load_kwargs["dtype"] = torch_dtype
+        if torch.cuda.is_available():
+            # Stream weights directly to GPU so low-RAM hosts (e.g. 8 GB RAM VMs) do not OOM.
+            load_kwargs["device_map"] = {"": 0}
 
     # Qwen3.5 checkpoints use Qwen3_5ForConditionalGeneration in transformers v5.
     try:
