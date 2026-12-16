@@ -876,7 +876,7 @@ def train_and_evaluate(cfg: TrainConfig, config_path: Path | None = None) -> dic
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train extractive QA model for Avito price task.")
+    parser = argparse.ArgumentParser(description="Train extractive span model.")
     parser.add_argument("--config", type=Path, required=True, help="Path to YAML config.")
     return parser.parse_args()
 

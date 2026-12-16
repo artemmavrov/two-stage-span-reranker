@@ -1,7 +1,7 @@
 [project]
 name = "price-from-dialogue"
 version = "0.1.0"
-description = "Extract buyer's maximum price from Avito dialogues"
+description = "Two-stage extractive span and LLM reranker pipeline"
 readme = "README.md"
 authors = [
     { name = "artemmavrov", email = "artemmavrov@gmail.com" }
