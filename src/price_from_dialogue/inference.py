@@ -36,13 +36,20 @@ from price_from_dialogue.train import predict_candidates, predict_topk_candidate
 logger = logging.getLogger(__name__)
 
 
+def _supports_native_bf16() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability()
+    return major >= 8 and torch.cuda.is_bf16_supported()
+
+
 def resolve_runtime_dtype(requested: str = "auto") -> str:
     """Pick optimal compute dtype for the current hardware (bf16 on Ampere+, fp16 on Turing/T4)."""
     if requested != "auto":
         return requested
     if not torch.cuda.is_available():
         return "float32"
-    if torch.cuda.is_bf16_supported():
+    if _supports_native_bf16():
         return "bfloat16"
     return "float16"
 
@@ -99,7 +106,7 @@ def blend_branch_predictions(
 def _resolve_encoder_precision(settings: dict[str, Any], device: torch.device) -> tuple[bool, bool]:
     if device.type != "cuda":
         return False, False
-    use_bf16 = bool(settings.get("bf16", False)) and torch.cuda.is_bf16_supported()
+    use_bf16 = bool(settings.get("bf16", False)) and _supports_native_bf16()
     use_fp16 = (bool(settings.get("fp16", False)) or bool(settings.get("bf16", False))) and (
         not use_bf16
     )

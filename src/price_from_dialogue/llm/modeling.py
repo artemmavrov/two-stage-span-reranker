@@ -3,9 +3,14 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+# Disable auto-downloaded Hub Triton/Liger kernels by default so inference works on hosts
+# without C/CUDA dev headers; users can still opt in via USE_HUB_KERNELS=1.
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 import torch
 import torch.nn as nn
